@@ -20,7 +20,7 @@ sealed abstract class Consumes[P, Parent <: String, Field <: String] extends Fac
   */
 final class FieldResolver[F[_], Facts <: Tuple](
     val field: FieldCoordinate,
-    val resolver: Resolver[F]
+    private[torpor] val resolver: Resolver[F]
 )
 
 /** A fragment and the resolvers for the fields that it must resolve. `S` is the type of the fragment, which has its SDL
@@ -29,7 +29,7 @@ final class FieldResolver[F[_], Facts <: Tuple](
 final class Source[F[_], Id <: String, S <: Sdl[?], Facts <: Tuple](
     val id: String,
     private[torpor] val fragment: S,
-    val entries: List[(FieldCoordinate, Resolver[F])]
+    private[torpor] val entries: List[(FieldCoordinate, Resolver[F])]
 ) {
   val sdl: String = fragment.text
 

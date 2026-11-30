@@ -12,7 +12,7 @@ import scala.concurrent.duration.*
 import scala.util.{Failure, Success, Try}
 
 /** How to read one field of a Scala value. The compose macro generates these: a leaf is encoded where it is read. */
-enum FieldAccess    {
+enum FieldAccess                    {
   case Leaf(get: Any => Json)
   case Composite(get: Any => Any)
 }
@@ -44,7 +44,7 @@ object Member {
 /** What the executor runs. Values are Scala values, held as `Any`; the compose macro proved their types. The arguments
   * are the value that the planner read with the fragment of the source.
   */
-enum Resolver[F[_]] {
+private[torpor] enum Resolver[F[_]] {
   case Root(run: Any => F[Any])
   case Batch(key: Any => Option[Any], batch: (Any, NonEmptyList[Any]) => F[Map[Any, Any]])
   case Suspending(start: Any => F[Step[Any, Json]], resume: (Json, Json) => F[Step[Any, Json]])
@@ -55,7 +55,7 @@ enum Resolver[F[_]] {
   * `members` gives the object types that a union or an interface can be. `typeOf` gives the SDL type that the field at
   * a coordinate returns. Both come from the merged schema, which this module does not know.
   */
-final class Executor[F[_]: Concurrent](
+final class Executor[F[_]: Concurrent] private[torpor] (
     resolvers: Map[(String, FieldCoordinate), Resolver[F]],
     objects: Map[(String, Class[?]), ObjectAccess],
     leaves: Map[FieldCoordinate, Any => Json],
