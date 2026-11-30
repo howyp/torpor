@@ -79,6 +79,32 @@ object DurableFixture {
     )
 }
 
+/** One schema with two servers. They have different bindings for `Code`, as after a deploy that changes a codec. */
+object DurableArgumentsFixture {
+  import net.andimiller.torpor.core.Binding
+
+  private def jobs(code: Binding.Scalar["Code", String]) = {
+    val sdl = schema
+      .binds(code)
+      .definition("""
+      scalar Code
+      extend type Query { job(code: Code!): String! }
+      """)
+    Source[IO]("jobs", sdl)(
+      resolver.suspending[IO](sdl.Query.job) { args =>
+        IO.pure(Step.suspend[String](args.code): Step[String, String])
+      }((handle: String, _: Json) => IO.pure(Step.complete(handle): Step[String, String]))
+    )
+  }
+
+  val lenient: DurableTorpor[IO] = Torpor.durable[IO](jobs(Binding.scalar["Code", String]))
+
+  val strict: DurableTorpor[IO] = {
+    val refusing = Decoder.decodeString.emap(text => Either.cond(text.startsWith("J"), text, s"not a code: $text"))
+    Torpor.durable[IO](jobs(Binding.scalar["Code", String](using summon, refusing, summon)))
+  }
+}
+
 /** Durable runs on the new code: a run suspends, is stored as JSON, and resumes with Scala values. */
 final class DurableSuite extends munit.CatsEffectSuite {
   import DurableFixture.*
@@ -204,6 +230,27 @@ final class DurableSuite extends munit.CatsEffectSuite {
       }
       assert(again.exists(_.isInstanceOf[RunOutcome.Finished]), s"the refusal did not keep the claim: $again")
       assertEquals(calls.resume.get, 1)
+    }
+  }
+
+  test("a stored run with an argument that a binding of this server refuses is refused, and stays") {
+    import DurableArgumentsFixture.*
+    for {
+      store   <- SnapshotStore.inMemory[IO]
+      started <- lenient.durable(store).start("""{ job(code: "x1") }""")
+      runId    = started match {
+                   case Right(RunOutcome.Suspended(runId, _)) => runId
+                   case other                                 => fail(s"expected a suspended run, got $other")
+                 }
+      payloads = Map("n0" -> Json.Null)
+      refused <- strict.durable(store).resume(runId, payloads)
+      again   <- lenient.durable(store).resume(runId, payloads)
+    } yield {
+      refused match {
+        case Left(ResumeError.Arguments(_, reasons)) => assert(reasons.exists(_.contains("not a code: x1")), reasons)
+        case other                                   => fail(s"expected a refusal, got $other")
+      }
+      assert(again.exists(_.isInstanceOf[RunOutcome.Finished]), s"the refusal did not keep the claim: $again")
     }
   }
 

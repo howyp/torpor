@@ -92,6 +92,7 @@ The four rules that Torpor adds:
 | An enum value in a variable as a JSON string | yes |
 | A custom scalar as an argument: a string, a number or a boolean | yes |
 | A custom scalar as an argument: an object or a list | no |
+| A value that a binding refuses, in a literal or in a variable | the request is refused before a resolver runs |
 | `@skip` and `@include` | yes, when the plan is made |
 | `@defer` and `@stream` | no: refused as unknown directives |
 | Introspection | yes: an operation of introspection fields only. Sangria answers it, and no resolver runs. |
@@ -148,6 +149,7 @@ Torpor removes one violation that Sangria gives incorrectly: an inline fragment 
 | A run id is a random UUID | yes |
 | The limits, hooks and error function apply to a durable run | yes |
 | A fingerprint of the schema in each snapshot. A resume refuses a different schema. | yes |
+| A resume reads the arguments of the stored plan again. It is refused if a binding now refuses one. | yes |
 | A run continues after a restart of the process | yes |
 | An extension field that suspends | no: root fields only |
 | The caller and its claims in the snapshot. Resume tokens with a time limit. | no |

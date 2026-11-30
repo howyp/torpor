@@ -16,4 +16,8 @@ enum ResumeError(val render: String) {
       extends ResumeError(
         s"run ${runId.value} was planned against schema $expected but the schema is now $actual; the client must re-issue"
       )
+  case Arguments(runId: RunId, refused: List[String])
+      extends ResumeError(
+        s"run ${runId.value} has arguments that this server cannot read: ${refused.mkString("; ")}; the client must re-issue"
+      )
 }

@@ -2,7 +2,7 @@ package net.andimiller.torpor.source
 
 import cats.effect.IO
 import io.circe.{Decoder, Encoder, Json}
-import net.andimiller.torpor.core.{Binding, FieldError, PathSegment}
+import net.andimiller.torpor.core.Binding
 import net.andimiller.torpor.macros.schema
 import net.andimiller.torpor.source.{Source, Torpor, resolver}
 
@@ -36,10 +36,14 @@ object InputObjectsFixture {
   def describe(filters: sdl.OrganizationFilters): String =
     s"limit-${filters.limit.getOrElse(-1)}-flags-${filters.hasFlags.toList.flatten.map(_.key).mkString(",")}"
 
+  // counts the calls of each resolver: a refused request makes none
+  val calls = new java.util.concurrent.atomic.AtomicInteger(0)
+
   val torpor: Torpor[IO] = Torpor[IO](
     Source[IO]("organizations", sdl)(
       (
         resolver.root[IO](sdl.Query.organizations) { args =>
+          calls.incrementAndGet()
           IO.pure(
             List(
               Organization(
@@ -56,7 +60,7 @@ object InputObjectsFixture {
   )
 }
 
-/** Input objects, defaults, the built-in scalars, and a custom scalar that fails with `INVALID_INPUT`. */
+/** Input objects, defaults, the built-in scalars, and a custom scalar that its binding refuses. */
 final class InputObjectsSuite extends munit.CatsEffectSuite {
   import InputObjectsFixture.*
 
@@ -110,14 +114,26 @@ final class InputObjectsSuite extends munit.CatsEffectSuite {
     refused("{ organizations(filters: { limit: 99999999999 }) { id } }", "too big to fit in Int")
   }
 
-  test("a custom scalar that its decoder rejects is INVALID_INPUT at the path of the field") {
-    Run(torpor, """{ at(instant: "not-a-time") }""").map { response =>
-      assert(response.data.hcursor.downField("at").focus.contains(Json.Null))
-      val errors = response.errors.toList
-      assertEquals(errors.map(_.code), List(FieldError.InvalidInput))
-      assertEquals(errors.head.path, List(PathSegment.Field("at")))
-      assert(errors.head.message.contains("not an ISO instant"), errors.head.message)
+  test("a custom scalar that its binding refuses refuses the request") {
+    refused("""{ at(instant: "not-a-time") }""", "not an ISO instant")
+  }
+
+  test("a custom scalar in a variable that its binding refuses refuses the request") {
+    import net.andimiller.torpor.core.Value
+    torpor.query(
+      "query ($when: Instant) { at(instant: $when) }",
+      None,
+      Map("when" -> Value.StringValue("nope"))
+    ) match {
+      case Left(error) => assert(error.render.exists(_.contains("not an ISO instant")), error.render.mkString("\n"))
+      case Right(_)    => fail("expected the request to be refused")
     }
+  }
+
+  test("a refused value in one field stops the request before a resolver of another field runs") {
+    val before = calls.get()
+    refused("""{ organizations { id } at(instant: "not-a-time") }""", "'Query.at'")
+    assertEquals(calls.get(), before)
   }
 
   test("a root field that is a nullable scalar can be absent") {

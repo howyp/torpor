@@ -162,7 +162,7 @@ object Codecs {
     Encoder.instance(p => Json.obj("rootType" := p.rootType, "roots" := p.roots, "nodes" := p.nodes))
   implicit val planDecoder: Decoder[Plan] =
     Decoder.instance(c =>
-      (c.get[String]("rootType"), c.get[SelectionSet]("roots"), c.get[List[PlanNode]]("nodes")).mapN(Plan(_, _, _))
+      (c.get[String]("rootType"), c.get[SelectionSet]("roots"), c.get[List[PlanNode]]("nodes")).mapN(Plan(_, _, _)())
     )
 
   implicit val unitEncoder: Encoder[Unit] = Encoder.instance(_ => Json.Null)

@@ -41,11 +41,13 @@ object Member {
   def apply[Name <: String, A]: Member[Name, A] = new Member[Name, A]()
 }
 
-/** What the executor runs. Values are Scala values, held as `Any`; the compose macro proved their types. */
+/** What the executor runs. Values are Scala values, held as `Any`; the compose macro proved their types. The arguments
+  * are the value that the planner read with the fragment of the source.
+  */
 enum Resolver[F[_]] {
-  case Root(run: List[Argument] => F[Any])
-  case Batch(key: Any => Option[Any], batch: (List[Argument], NonEmptyList[Any]) => F[Map[Any, Any]])
-  case Suspending(start: List[Argument] => F[Step[Any, Json]], resume: (Json, Json) => F[Step[Any, Json]])
+  case Root(run: Any => F[Any])
+  case Batch(key: Any => Option[Any], batch: (Any, NonEmptyList[Any]) => F[Map[Any, Any]])
+  case Suspending(start: Any => F[Step[Any, Json]], resume: (Json, Json) => F[Step[Any, Json]])
 }
 
 /** Runs a plan on Scala values, and writes the response. JSON is written in one place: `assemble`.
@@ -179,16 +181,18 @@ final class Executor[F[_]: Concurrent](
     }
 
   private def resolved(plan: Plan, node: PlanNode, inputs: Map[NodeId, NodeResult]): F[Either[Json, NodeResult]] = {
-    val path = rootPath(plan, node)
+    val path      = rootPath(plan, node)
+    // total: the server reads the arguments of each node before it runs a plan
+    val arguments = plan.arguments(node.id)
     resolvers(node.source -> node.field) match {
       case Resolver.Root(run) =>
-        guarded(run(node.args)).flatMap {
+        guarded(run(arguments)).flatMap {
           case Right(value) => F.pure(Right(NodeResult(node.source, node.field, List(path -> value), Chain.empty)))
           case Left(t)      => failure(node, List(path), t).map(Right(_))
         }
 
       case Resolver.Suspending(start, _) =>
-        guarded(start(node.args)).flatMap {
+        guarded(start(arguments)).flatMap {
           case Right(Step.Complete(value)) =>
             F.pure(Right(NodeResult(node.source, node.field, List(path -> value), Chain.empty)))
           case Right(Step.Suspend(handle)) => F.pure(Left(handle))
@@ -217,7 +221,7 @@ final class Executor[F[_]: Concurrent](
             case None       =>
               F.pure(Right(NodeResult(node.source, node.field, keyed.map(_._1 -> null) ++ nulls, errs)))
             case Some(keys) =>
-              guarded(batch(node.args, keys)).flatMap {
+              guarded(batch(arguments, keys)).flatMap {
                 case Left(t)        =>
                   failure(node, keyed.map(_._1), t).map(result =>
                     Right(result.copy(values = result.values ++ nulls, errors = result.errors ++ errs))

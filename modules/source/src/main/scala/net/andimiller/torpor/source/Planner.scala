@@ -49,7 +49,38 @@ object Planner {
       variables: Map[String, Value] = Map.empty,
       limits: Limits = Limits.none
   ): Either[NonEmptyChain[PlanError], Plan] =
-    new Builder(schema, validated, variables, limits).run()
+    new Builder(schema, validated, variables, limits, Map.empty).run()
+
+  /** The plan of a server: the readers of its sources read the arguments of each node. */
+  private[torpor] def buildWith(
+      schema: Schema,
+      validated: Validated,
+      variables: Map[String, Value],
+      limits: Limits,
+      readers: Readers
+  ): Either[NonEmptyChain[PlanError], Plan] =
+    new Builder(schema, validated, variables, limits, readers).run()
+
+  /** How to read the arguments of a field as the value that its resolver takes, by source and coordinate. The readers
+    * of a server come from the fragments of its sources, which also give the type that each resolver takes. With no
+    * reader, a node has its literal arguments only.
+    */
+  private[torpor] type Readers = Map[(String, FieldCoordinate), List[Argument] => Either[String, Any]]
+
+  /** The arguments of each node of `plan` that has none yet, read from the literal arguments of the node. A plan from a
+    * snapshot needs this. `Left` has each node whose arguments its reader refuses.
+    */
+  private[torpor] def readArguments(plan: Plan, readers: Readers): Either[NonEmptyChain[String], Plan] = {
+    val read = plan.nodes.filterNot(node => plan.arguments.contains(node.id)).flatMap { node =>
+      readers.get(node.source -> node.field).map { reader =>
+        reader(node.args).left.map(why => s"${node.field.render}: $why").map(node.id -> _)
+      }
+    }
+    NonEmptyChain.fromSeq(read.collect { case Left(why) => why }) match {
+      case Some(refused) => Left(refused)
+      case None          => Right(plan.withArguments(plan.arguments ++ read.collect { case Right(entry) => entry }))
+    }
+  }
 
   private val builtinScalars = Set("Int", "Float", "String", "Boolean", "ID")
 
@@ -64,11 +95,13 @@ object Planner {
       schema: Schema,
       validated: Validated,
       variables: Map[String, Value],
-      limits: Limits
+      limits: Limits,
+      readers: Readers
   ) {
     import validated.{document, operation}
 
     private var nodes   = List.empty[PlanNode]
+    private var decoded = Map.empty[NodeId, Any]
     private var counter = 0
     // how many fields are planned, and if that is over the limit. The planner stops there: a field that is planned
     // once per implementer can make a large plan from a small query.
@@ -92,7 +125,7 @@ object Planner {
           (root.name, planSelectionSet(root, fields, level = 1, parentNode = None, atRoot = true))
       }
 
-      val plan = Plan(rootTypeName, roots, nodes.sortBy(node => idOrder(node.id)).toList)
+      val plan = Plan(rootTypeName, roots, nodes.sortBy(node => idOrder(node.id)).toList)(decoded)
 
       if (plan.depth > limits.maxDepth) {
         error(
@@ -324,19 +357,32 @@ object Planner {
         if (raw.name == "__typename") {
           Some(TypeNameField(raw.responseKey, raw.condition))
         } else {
-          val definition = raw.definition
-          val childName  = definition.tpe.named
-          val args       = planArguments(raw)
+          val definition             = raw.definition
+          val childName              = definition.tpe.named
+          val args                   = planArguments(raw)
+          // The fragment of the source reads the arguments as the value that the resolver takes. A value that a
+          // binding refuses is an error of the request, before any resolver runs.
+          def read(id: NodeId): Unit =
+            args.foreach { literal =>
+              readers.get(definition.origin.source -> FieldCoordinate(raw.condition, raw.name)).foreach { reader =>
+                reader(literal) match {
+                  case Right(value) => decoded += id -> value
+                  case Left(why)    =>
+                    error(PlanErrorKind.InvalidValue, s"argument of '${raw.condition}.${raw.name}': $why", raw.origin)
+                }
+              }
+            }
 
           if (isLeaf(childName)) {
             // a leaf added by `extend type` is served by its own resolver, exactly like a composite extension field
             if (atRoot || definition.fromExtension) {
               val id = nextId()
+              read(id)
               nodes :+= PlanNode(
                 id = id,
                 source = definition.origin.source,
                 field = FieldCoordinate(raw.condition, raw.name),
-                args = args,
+                args = args.getOrElse(Nil),
                 selectionSet = SelectionSet.empty,
                 dependencies = parentNode.toList,
                 level = level
@@ -363,12 +409,13 @@ object Planner {
                   // One node per selection site, so its arguments are the same for every parent in it. If node sharing
                   // across response keys ever lands, the arguments must join the node's identity.
                   val id    = nextId()
+                  read(id)
                   val inner = planSelectionSet(child, expanded, level + 1, Some(id), atRoot = false)
                   nodes :+= PlanNode(
                     id = id,
                     source = definition.origin.source,
                     field = FieldCoordinate(raw.condition, raw.name),
-                    args = args,
+                    args = args.getOrElse(Nil),
                     selectionSet = inner,
                     dependencies = parentNode.toList,
                     level = level
@@ -438,16 +485,17 @@ object Planner {
       }
 
     /** Sangria fills the SDL defaults, substitutes the variables and coerces each argument to its declared type. The
-      * plan holds the result, so a bad client value is a request error and not a resolver failure.
+      * plan holds the result, so a bad client value is a request error and not a resolver failure. `None` when a value
+      * does not fit: the plan then has an error.
       */
-    private def planArguments(raw: RawField): List[Argument] =
-      coerced.toList.flatMap { variables =>
+    private def planArguments(raw: RawField): Option[List[Argument]] =
+      coerced.flatMap { variables =>
         val written = raw.args.map(argument => argument.name -> argument.value)
         schema.sangria.arguments(raw.condition, raw.name, written, variables) match {
           case Left(reasons) =>
             reasons.foreach(error(PlanErrorKind.InvalidValue, _, raw.origin))
-            Nil
-          case Right(values) => values.map((name, value) => Argument(name, value))
+            None
+          case Right(values) => Some(values.map((name, value) => Argument(name, value)))
         }
       }
 

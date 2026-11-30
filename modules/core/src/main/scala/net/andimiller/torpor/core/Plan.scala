@@ -9,7 +9,15 @@ package net.andimiller.torpor.core
   *
   * `rootType` is the schema type the root selections apply to, which the executor needs for root-level `__typename`.
   */
-final case class Plan(rootType: String, roots: SelectionSet, nodes: List[PlanNode]) {
+final case class Plan(rootType: String, roots: SelectionSet, nodes: List[PlanNode])(
+    /** The arguments of each node, as the Scala value that its resolver takes. The planner reads them, so a value that
+      * a binding refuses is an error of the plan. They are not part of the data of the plan: a plan from a snapshot has
+      * none, and the server reads them again from `PlanNode.args`.
+      */
+    private[torpor] val arguments: Map[NodeId, Any] = Map.empty
+) {
+  private[torpor] def withArguments(arguments: Map[NodeId, Any]): Plan = Plan(rootType, roots, nodes)(arguments)
+
   def node(id: NodeId): Option[PlanNode] = nodes.find(_.id == id)
 
   /** Longest dependency chain, counting root nodes as level 1. */

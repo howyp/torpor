@@ -15,12 +15,12 @@ sealed abstract class Produces[G <: String, B, Parent <: String, Field <: String
 /** The resolver for `Parent.Field` reads its parent, a value of the SDL type `Parent`, as the Scala type `P`. */
 sealed abstract class Consumes[P, Parent <: String, Field <: String] extends Fact
 
-/** One resolver. No `Encoder` and no `Decoder` for the result or the parent. `make` takes the function that reads the
-  * arguments of the field, which the fragment of the source has.
+/** One resolver. No `Encoder` and no `Decoder` for the result or the parent. It takes the arguments of its field as the
+  * value that the planner read with the fragment of the source.
   */
 final class FieldResolver[F[_], Facts <: Tuple](
     val field: FieldCoordinate,
-    val make: (List[Argument] => Any) => Resolver[F]
+    val resolver: Resolver[F]
 )
 
 /** A fragment and the resolvers for the fields that it must resolve. `S` is the type of the fragment, which has its SDL
@@ -33,8 +33,16 @@ final class Source[F[_], Id <: String, S <: Sdl[?], Facts <: Tuple](
 ) {
   val sdl: String = fragment.text
 
+  /** How the planner reads the arguments of each field that this source resolves. A `Left` is a value that a binding
+    * refuses.
+    */
+  private[torpor] def readers: Map[FieldCoordinate, List[Argument] => Either[String, Any]] =
+    entries.map { case (field, _) =>
+      field -> ((written: List[Argument]) => fragment.readArguments(field, written))
+    }.toMap
+
   def apply[Rs <: Matchable](resolvers: Rs)(using Facts =:= EmptyTuple): Source[F, Id, S, Source.FactsOf[Rs]] =
-    new Source(id, fragment, Source.entries[F](fragment, resolvers))
+    new Source(id, fragment, Source.entries[F](resolvers))
 }
 
 object Source {
@@ -51,22 +59,11 @@ object Source {
       new Source(id, sdl, Nil)
   }
 
-  /** The fragment reads the arguments of each field that the source resolves. A value that a binding refuses is bad
-    * input for that field.
-    */
-  private def entries[F[_]](fragment: Sdl[?], resolvers: Matchable): List[(FieldCoordinate, Resolver[F])] =
+  private def entries[F[_]](resolvers: Matchable): List[(FieldCoordinate, Resolver[F])] =
     resolvers match {
-      case resolver: FieldResolver[F, ?] @unchecked =>
-        val read = (written: List[Argument]) =>
-          fragment.readArguments(resolver.field, written) match {
-            case Right(arguments) => arguments
-            case Left(why)        =>
-              throw new InvalidInputException(s"cannot read the arguments of ${resolver.field.render}: $why")
-          }
-        List(resolver.field -> resolver.make(read))
-      case tuple: Tuple                             =>
-        tuple.productIterator.toList.flatMap(e => entries[F](fragment, e.asInstanceOf[Matchable]))
-      case other                                    => throw new IllegalArgumentException(s"not a resolver: $other")
+      case entry: FieldResolver[F, ?] @unchecked => List(entry.field -> entry.resolver)
+      case tuple: Tuple                          => tuple.productIterator.toList.flatMap(e => entries[F](e.asInstanceOf[Matchable]))
+      case other                                 => throw new IllegalArgumentException(s"not a resolver: $other")
     }
 
   def all[F[_]](sources: Matchable): List[Source[F, ?, ?, ?]] = sources match {
@@ -87,7 +84,7 @@ object resolver {
 
   final class Root[F[_], T <: String, N <: String, A, R <: String](c: FieldCoordinate) {
     def apply[B](run: A => F[B])(using Functor[F]): FieldResolver[F, Produces[R, B, T, N] *: EmptyTuple] =
-      new FieldResolver(c, read => Resolver.Root(arguments => run(read(arguments).asInstanceOf[A]).map(b => b: Any)))
+      new FieldResolver(c, Resolver.Root(arguments => run(arguments.asInstanceOf[A]).map(b => b: Any)))
   }
 
   def field[F[_]]: FieldStart[F] = new FieldStart[F]
@@ -108,13 +105,11 @@ object resolver {
     ): FieldResolver[F, (Consumes[P, T, N], Produces[R, V, T, N])] =
       new FieldResolver(
         c,
-        read =>
-          Resolver.Batch(
-            key = parent => extract(parent.asInstanceOf[P]),
-            batch = (arguments, keys) =>
-              run(read(arguments).asInstanceOf[A], keys.asInstanceOf[NonEmptyList[K]])
-                .map(_.asInstanceOf[Map[Any, Any]])
-          )
+        Resolver.Batch(
+          key = parent => extract(parent.asInstanceOf[P]),
+          batch = (arguments, keys) =>
+            run(arguments.asInstanceOf[A], keys.asInstanceOf[NonEmptyList[K]]).map(_.asInstanceOf[Map[Any, Any]])
+        )
       )
   }
 
@@ -137,15 +132,14 @@ object resolver {
       }
       new FieldResolver(
         c,
-        read =>
-          Resolver.Suspending(
-            start = arguments => erased(start(read(arguments).asInstanceOf[A])),
-            resume = (handle, payload) =>
-              decoder.decodeJson(handle) match {
-                case Left(error)    => throw new InvalidInputException(s"cannot decode handle for ${c.render}: $error")
-                case Right(decoded) => erased(resume(decoded, payload))
-              }
-          )
+        Resolver.Suspending(
+          start = arguments => erased(start(arguments.asInstanceOf[A])),
+          resume = (handle, payload) =>
+            decoder.decodeJson(handle) match {
+              case Left(error)    => throw new InvalidInputException(s"cannot decode handle for ${c.render}: $error")
+              case Right(decoded) => erased(resume(decoded, payload))
+            }
+        )
       )
     }
   }

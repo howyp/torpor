@@ -28,7 +28,11 @@ class ExplainSuite extends munit.FunSuite {
     2
   )
   private val plan  =
-    Plan("Query", SelectionSet(List(NodeField("pets", "pets", NodeId("n0"), TypeRef.Named("Pet")))), List(pets, owner))
+    Plan(
+      "Query",
+      SelectionSet(List(NodeField("pets", "pets", NodeId("n0"), TypeRef.Named("Pet")))),
+      List(pets, owner)
+    )()
 
   test("mermaid names each call by source and coordinate, and draws key flow") {
     val mermaid = Explain.mermaid(plan)

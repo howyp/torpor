@@ -86,7 +86,7 @@ sealed class Torpor[F[_]: Concurrent] private[source] (private[source] val parts
     Executable.validate(schema, query, operationName).leftMap(QueryError.Validation(_))
 
   private def planOf(validated: Validated, variables: Map[String, Value]): Either[QueryError, Plan] =
-    Planner.build(schema, validated, variables, limits).leftMap(QueryError.Planning(_))
+    Planner.buildWith(schema, validated, variables, limits, readers).leftMap(QueryError.Planning(_))
 
   /** The whole request path: validate, plan, run. An operation that selects introspection fields only is answered from
     * the schema: it has no plan, and no resolver runs.
@@ -107,7 +107,14 @@ sealed class Torpor[F[_]: Concurrent] private[source] (private[source] val parts
       }
     }
 
-  def run(plan: Plan): F[Response] = executor.run(plan)
+  /** Runs a plan. A plan that this server made has its arguments. A plan from somewhere else, such as one that was read
+    * from JSON, gets them here, and fails if a binding refuses one.
+    */
+  def run(plan: Plan): F[Response] =
+    Planner.readArguments(plan, readers) match {
+      case Right(ready)  => executor.run(ready)
+      case Left(refused) => F.raiseError(new InvalidInputException(refused.toChain.toList.mkString("; ")))
+    }
 
   private def timed(query: String)(response: F[Response]): F[Response] =
     F.unit.flatMap { _ =>
@@ -125,7 +132,7 @@ sealed class Torpor[F[_]: Concurrent] private[source] (private[source] val parts
       .start(executor.suspendable(plan), RunMode.Flow)(executor.graphOf(plan))
       .map(outcome(plan, _))
 
-  /** The outer `Left` is a snapshot that this server cannot read. */
+  /** The outer `Left` is a snapshot that this server cannot read. `plan` has its arguments. */
   private[source] def resumeRun(
       plan: Plan,
       snapshot: Json,
@@ -228,7 +235,8 @@ final class Durable[F[_]: Concurrent: UUIDGen] private[source] (torpor: Torpor[F
           case Left((snapshot, waiting)) =>
             // a random id: it is unique across processes, and it cannot be guessed. A run id is the token to resume.
             UUIDGen[F].randomUUID.map(uuid => RunId(uuid.toString)).flatMap { runId =>
-              store.create(runId, StoredRun(schemaHash, plan, snapshot, Revision(1))).flatMap {
+              // a stored plan has its literal arguments only, in each store: a resume reads them again
+              store.create(runId, StoredRun(schemaHash, plan.withArguments(Map.empty), snapshot, Revision(1))).flatMap {
                 case Left(error) => F.raiseError(new IllegalStateException(error.render))
                 case Right(_)    => F.pure(Right(RunOutcome.Suspended(runId, waiting)))
               }
@@ -246,17 +254,29 @@ final class Durable[F[_]: Concurrent: UUIDGen] private[source] (torpor: Torpor[F
         if (claimed.schemaHash != schemaHash)
           release.as(Left(ResumeError.SchemaDrift(runId, claimed.schemaHash, schemaHash)))
         else
-          torpor.resumeRun(claimed.plan, claimed.run, payloads).onError(_ => release).flatMap {
-            case Left(detail)                     =>
-              release.as(Left(ResumeError.Store(StoreError.Corrupt(runId, detail))))
-            case Right(Right(response))           =>
-              store.delete(runId, claimed.revision).as(Right(RunOutcome.Finished(response)))
-            case Right(Left((snapshot, waiting))) =>
-              store.replace(runId, claimed.revision, claimed.copy(run = snapshot, claimed = false)).map {
-                case Left(error) => Left(ResumeError.Store(error))
-                case Right(_)    => Right(RunOutcome.Suspended(runId, waiting))
-              }
+          Planner.readArguments(claimed.plan, torpor.parts.readers) match {
+            case Left(refused) => release.as(Left(ResumeError.Arguments(runId, refused.toChain.toList)))
+            case Right(plan)   => resumed(runId, claimed, plan, payloads, release)
           }
+    }
+
+  private def resumed(
+      runId: RunId,
+      claimed: StoredRun,
+      plan: Plan,
+      payloads: Map[String, Json],
+      release: F[Unit]
+  ): F[Either[ResumeError, RunOutcome]] =
+    torpor.resumeRun(plan, claimed.run, payloads).onError(_ => release).flatMap {
+      case Left(detail)                     =>
+        release.as(Left(ResumeError.Store(StoreError.Corrupt(runId, detail))))
+      case Right(Right(response))           =>
+        store.delete(runId, claimed.revision).as(Right(RunOutcome.Finished(response)))
+      case Right(Left((snapshot, waiting))) =>
+        store.replace(runId, claimed.revision, claimed.copy(run = snapshot, claimed = false)).map {
+          case Left(error) => Left(ResumeError.Store(error))
+          case Right(_)    => Right(RunOutcome.Suspended(runId, waiting))
+        }
     }
 }
 
@@ -280,12 +300,13 @@ object Torpor {
   ): DurableTorpor[F] =
     ${ ComposeMacro.durable[F]('sources, 'members, 'concurrent) }
 
-  /** Everything that a server holds. The compose macro gives what makes the first five; the `with…` methods set the
+  /** Everything that a server holds. The compose macro gives what makes the first six; the `with…` methods set the
     * others.
     */
   private[source] final case class Parts[F[_]](
       schema: Schema,
       resolvers: Map[(String, FieldCoordinate), Resolver[F]],
+      readers: Planner.Readers,
       objects: Map[(String, Class[?]), ObjectAccess],
       leaves: Map[FieldCoordinate, Any => Json],
       codecs: Map[(String, FieldCoordinate), SnapshotCodec],
@@ -304,6 +325,8 @@ object Torpor {
       schema = merged(sources.map(s => SdlFragment(s.id, s.sdl))),
       resolvers =
         sources.flatMap(s => s.entries.map { case (coordinate, resolver) => (s.id -> coordinate) -> resolver }).toMap,
+      readers =
+        sources.flatMap(s => s.readers.map { case (coordinate, reader) => (s.id -> coordinate) -> reader }).toMap,
       objects = objects,
       leaves = leaves,
       codecs = codecs,
