@@ -7,7 +7,7 @@ import sangria.ast
 import sangria.execution.{ExceptionHandler, Executor, ValueCollector, VariableValue, WithViolations}
 import sangria.marshalling.{InputUnmarshaller, MarshallerCapability}
 import sangria.marshalling.queryAst.*
-import sangria.renderer.SchemaRenderer
+import sangria.renderer.{SchemaFilter, SchemaRenderer}
 import sangria.schema.{
   DefaultAstSchemaBuilder,
   EnumType,
@@ -42,7 +42,9 @@ final private[torpor] class SangriaSchema private (underlying: Underlying[Any, A
       .filterNot(SangriaSchema.isFalseSpread)
 
   /** The schema as one SDL document. */
-  lazy val render: String = SchemaRenderer.renderSchema(underlying)
+  // Sangria has scalars of its own that the specification does not have, such as `Long` and `BigDecimal`. A fragment
+  // that declares one declares a custom scalar, so its definition is in the document.
+  lazy val render: String = SchemaRenderer.renderSchema(underlying, SchemaFilter.withoutGraphQLBuiltIn)
 
   /** The variables of one operation, coerced to the types that the operation declares. `Left` has why a value does not
     * fit.
