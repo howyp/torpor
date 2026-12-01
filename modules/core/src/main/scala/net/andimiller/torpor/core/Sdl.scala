@@ -36,6 +36,11 @@ object Sdl {
   /** The same, for a result binding: `result ID as PetId`. */
   private[torpor] val ResultPrefix = "result "
 
+  /** The value that a binding came from: `origin Date` is the name of that value as a literal type, or its singleton
+    * type. Two fragments have the same binding for an SDL type when this type is the same, which the compiler can see.
+    */
+  private[torpor] val OriginPrefix = "origin "
+
   final class TypeFields(typeName: String) extends Selectable {
     def selectDynamic(fieldName: String): FieldCoordinate = FieldCoordinate(typeName, fieldName)
   }
