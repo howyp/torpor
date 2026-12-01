@@ -9,23 +9,25 @@ import net.andimiller.torpor.schema.{Schema, SdlFragment}
   *
   * {{{
   * final class SchemaGoldenTest extends GoldenGraphqlsTest {
-  *   def schemas = List(EsiGraphQL.characters, EsiGraphQL.universe, EsiGraphQL.routes)
-  *   override def golden = Paths.get("examples/esi/src/test/resources/full.graphqls")
+  *   def fragments       = List(PetshopSchema.pets, PetshopSchema.owners)
+  *   override def golden = Paths.get("src/test/resources/petshop.graphqls")
   * }
   * }}}
+  *
+  * The schema depends only on the fragments, so the test needs no source, no resolver and no backend.
   *
   * A missing file is written rather than failed, so the first run of a new example produces the file to review.
   */
 abstract class GoldenGraphqlsTest extends munit.FunSuite {
 
-  /** The `schema"""…"""` values, in any order: they are merged before rendering, exactly as at startup. */
-  def schemas: List[Sdl[?]]
+  /** The fragments of the sources that the server composes, in any order. */
+  def fragments: List[Sdl[?]]
 
   /** Where the merged contract is kept, relative to the working directory: under sbt, the build root. */
   def golden: Path = Paths.get("src/test/resources/schema.graphqls")
 
   test(s"the merged schema matches $golden") {
-    GoldenGraphqls.assertMatches(golden, schemas.map(_.text))
+    GoldenGraphqls.assertMatches(golden, fragments.map(_.text))
   }
 }
 
@@ -36,11 +38,8 @@ object GoldenGraphqls extends munit.Assertions {
     val mergeable = fragments.zipWithIndex.map { case (sdl, index) => SdlFragment(s"source-$index", sdl) }
     val merged    = Schema
       .merge(mergeable)
-      .fold(
-        errors => fail(errors.toChain.toList.map(_.render).mkString("\n")),
-        identity
-      )
-    SdlRenderer.render(merged) + "\n"
+      .fold(errors => fail(errors.toChain.toList.map(_.render).mkString("\n")), identity)
+    merged.render.stripTrailing + "\n"
   }
 
   /** Write `file` when it does not exist yet; otherwise fail with a diff if the merged schema no longer matches it. */

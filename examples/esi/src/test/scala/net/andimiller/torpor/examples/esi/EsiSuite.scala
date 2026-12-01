@@ -4,8 +4,7 @@ import cats.data.NonEmptyList
 import cats.effect.IO
 import net.andimiller.torpor.examples.esi.client.*
 import net.andimiller.torpor.core.{PathSegment, Response as GraphQLResponse}
-import net.andimiller.torpor.source.{Planner, RunOutcome, Torpor}
-import net.andimiller.torpor.schema.Executable
+import net.andimiller.torpor.source.Torpor
 import io.circe.Json
 import org.http4s.{HttpApp, Method, Response, Status, Uri}
 import org.http4s.circe.*
@@ -98,14 +97,11 @@ final class EsiSuite extends munit.CatsEffectSuite {
       namesById = Map(6001L -> "The Forge", 6002L -> "Domain")
     )
 
-  private def run(esi: FakeEsi, query: String): IO[GraphQLResponse] = {
-    val torpor = EsiGraphQL.torpor(esi)
-    val schema = EsiGraphQL.schema(esi)
-    torpor.query(schema, query) match {
+  private def run(esi: FakeEsi, query: String): IO[GraphQLResponse] =
+    EsiGraphQL.server(esi).query(query) match {
       case Left(error) => IO.raiseError(new RuntimeException(error.render.mkString("; ")))
       case Right(io)   => io
     }
-  }
 
   test("lookup by id") {
     val esi = fake()
@@ -271,8 +267,7 @@ final class EsiSuite extends munit.CatsEffectSuite {
 
   test("explain prints the plan without running a resolver") {
     val esi     = fake()
-    val schema  = EsiGraphQL.schema(esi)
-    val app     = ExplainRoute.routes(schema).orNotFound
+    val app     = ExplainRoute.routes(EsiGraphQL.server(esi)).orNotFound
     val request = org.http4s
       .Request[IO](Method.POST, Uri.unsafeFromString("/explain"))
       .withEntity(
@@ -308,14 +303,11 @@ final class EsiSuite extends munit.CatsEffectSuite {
     val esi      = fake()
     // `universe` extends types `characters` defines, but it is listed first here
     val reversed =
-      Torpor[IO](EsiGraphQL.routesSource(esi), EsiGraphQL.universeSource(esi), EsiGraphQL.charactersSource(esi))
-    val schema   = reversed.schema.fold(
-      errors => fail(errors.toChain.toList.map(_.render).mkString("; ")),
-      identity
-    )
+      Torpor[IO](
+        (EsiGraphQL.routesSource(esi), EsiGraphQL.universeSource(esi), EsiGraphQL.charactersSource(esi))
+      )
 
-    assertEquals(reversed.checkCoverage(schema), Right(()))
-    reversed.query(schema, "{ character(id: 1001) { corporation { alliance { name } } } }") match {
+    reversed.query("{ character(id: 1001) { corporation { alliance { name } } } }") match {
       case Left(error) => fail(error.render.mkString("; "))
       case Right(io)   =>
         io.map { response =>
@@ -330,11 +322,5 @@ final class EsiSuite extends munit.CatsEffectSuite {
           )
         }
     }
-  }
-
-  test("every SDL field the example declares has a resolver") {
-    val esi    = fake()
-    val torpor = EsiGraphQL.torpor(esi)
-    assertEquals(torpor.checkCoverage(EsiGraphQL.schema(esi)), Right(()))
   }
 }

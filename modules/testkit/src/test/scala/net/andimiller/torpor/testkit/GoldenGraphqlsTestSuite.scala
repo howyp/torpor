@@ -76,9 +76,10 @@ final class GoldenGraphqlsTestSuite extends munit.FunSuite {
     def render(sdl: String) = GoldenGraphqls.render(List(sdl))
     val rendered            = render(
       "\"\"\"A thing.\"\"\"\ninterface Named { name: String! }\n" +
-        "type Thing implements Named { name: String! tags(limit: Int!): [String]! }"
+        "type Thing implements Named { name: String! tags(limit: Int!): [String]! }\n" +
+        "type Query { thing: Thing }"
     )
-    assert(rendered.contains("\"\"\"A thing.\"\"\""), rendered)
+    assert(rendered.contains("\"A thing.\""), rendered)
     assert(rendered.contains("type Thing implements Named {"), rendered)
     assert(rendered.contains("  tags(limit: Int!): [String]!"), rendered)
 

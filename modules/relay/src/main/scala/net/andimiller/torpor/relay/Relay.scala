@@ -1,7 +1,5 @@
 package net.andimiller.torpor.relay
 
-import io.circe.Decoder
-
 /** Relay pagination over an already-ordered list.
   *
   * torpor does not need to know about Relay: `first`/`after`/`last`/`before` are ordinary field arguments, and this
@@ -14,19 +12,6 @@ final case class PageArgs(
     last: Option[Int] = None,
     before: Option[String] = None
 )
-
-object PageArgs {
-
-  /** So a root or keyed resolver can take `PageArgs` directly with `.args[PageArgs]`. */
-  given Decoder[PageArgs] = Decoder.instance { cursor =>
-    for {
-      first  <- cursor.get[Option[Int]]("first")
-      after  <- cursor.get[Option[String]]("after")
-      last   <- cursor.get[Option[Int]]("last")
-      before <- cursor.get[Option[String]]("before")
-    } yield PageArgs(first, after, last, before)
-  }
-}
 
 final case class Edge[A](cursor: String, node: A)
 

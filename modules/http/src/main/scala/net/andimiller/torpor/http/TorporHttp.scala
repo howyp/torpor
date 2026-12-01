@@ -4,7 +4,6 @@ import cats.effect.Concurrent
 import cats.syntax.all._
 import io.circe.{Json, JsonObject}
 import net.andimiller.torpor.core.Value
-import net.andimiller.torpor.schema.Schema
 import net.andimiller.torpor.source.Torpor
 import org.http4s._
 import org.http4s.circe._
@@ -16,15 +15,14 @@ import org.http4s.dsl.Http4sDsl
   */
 object TorporHttp {
 
-  def routes[F[_]: Concurrent](torpor: Torpor[F], schema: Schema): HttpRoutes[F] =
-    routes(torpor, schema, (_: Request[F]) => Concurrent[F].unit)
+  def routes[F[_]: Concurrent](torpor: Torpor[F]): HttpRoutes[F] =
+    routes(torpor, (_: Request[F]) => Concurrent[F].unit)
 
   /** `setup` runs before the query, so a request can put its caller into an `IOLocal` that resolvers read. That is the
     * one blessed way to give resolvers a request context; nothing is threaded through `Torpor`.
     */
   def routes[F[_]: Concurrent](
       torpor: Torpor[F],
-      schema: Schema,
       setup: Request[F] => F[Unit]
   ): HttpRoutes[F] = {
     val dsl = new Http4sDsl[F] {}
@@ -49,7 +47,7 @@ object TorporHttp {
             .map(_.toMap.map { case (name, value) => name -> Value.fromJson(value) })
             .getOrElse(Map.empty[String, Value])
 
-          torpor.query(schema, query, operationName, variables) match {
+          torpor.query(query, operationName, variables) match {
             case Left(error) => Ok(errorJson(error.render)) // GraphQL errors are 200, per the spec
             case Right(io)   => io.flatMap(response => Ok(response.toJson))
           }

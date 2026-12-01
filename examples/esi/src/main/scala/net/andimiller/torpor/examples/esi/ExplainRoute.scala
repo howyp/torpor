@@ -1,11 +1,9 @@
 package net.andimiller.torpor.examples.esi
 
-import cats.data.NonEmptyChain
 import cats.effect.IO
 import io.circe.Json
 import net.andimiller.torpor.explain.Explain
-import net.andimiller.torpor.schema.{Executable, Schema}
-import net.andimiller.torpor.source.Planner
+import net.andimiller.torpor.source.Torpor
 import org.http4s.*
 import org.http4s.circe.*
 import org.http4s.dsl.io.*
@@ -19,20 +17,16 @@ object ExplainRoute {
 
   private val badBody = "body must be JSON with a 'query' string\n"
 
-  private def renderProblems[E](problems: NonEmptyChain[E])(render: E => String): String =
-    problems.toChain.toList.map(render).mkString("\n") + "\n"
-
-  def routes(schema: Schema): HttpRoutes[IO] = HttpRoutes.of[IO] { case req @ POST -> Root / "explain" =>
+  def routes(server: Torpor[IO]): HttpRoutes[IO] = HttpRoutes.of[IO] { case req @ POST -> Root / "explain" =>
     req.as[Json].attempt.flatMap {
       case Left(_)     => BadRequest(badBody)
       case Right(body) =>
         val explained = for {
-          query     <- body.hcursor.get[String]("query").left.map(_ => badBody)
-          validated <- Executable
-                         .validate(schema, query, body.hcursor.get[String]("operationName").toOption)
-                         .left
-                         .map(renderProblems(_)(_.render))
-          plan      <- Planner.build(schema, validated).left.map(renderProblems(_)(_.render))
+          query <- body.hcursor.get[String]("query").left.map(_ => badBody)
+          plan  <- server
+                     .plan(query, body.hcursor.get[String]("operationName").toOption)
+                     .left
+                     .map(_.render.mkString("\n") + "\n")
         } yield Explain.mermaid(plan) + "\n\n" + Explain.report(plan) + "\n"
         Ok(explained.merge)
     }

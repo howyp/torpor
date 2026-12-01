@@ -2,9 +2,35 @@ package net.andimiller.torpor.conformance
 
 import cats.data.NonEmptyChain
 import net.andimiller.torpor.schema.*
-import net.andimiller.torpor.schema.ValidationRule.*
+import SpecRule.*
 
-/** Validation conformance for the M0 subset.
+/** The part of the specification that a case is about. */
+enum SpecRule(val label: String) {
+  case DocumentSyntax extends SpecRule("document syntax")
+  case ExecutableDefinitions extends SpecRule("5.1.1 Executable Definitions")
+  case OperationNameUniqueness extends SpecRule("5.2.1.1 Operation Name Uniqueness")
+  case LoneAnonymousOperation extends SpecRule("5.2.2.1 Lone Anonymous Operation")
+  case OperationSelection extends SpecRule("operation selection")
+  case OperationType extends SpecRule("operation type")
+  case FragmentNameUniqueness extends SpecRule("5.5.1.1 Fragment Name Uniqueness")
+  case FragmentTypeExistence extends SpecRule("5.5.1.2 Fragment Spread Type Existence")
+  case FragmentCycles extends SpecRule("5.5.2.1 Fragment Spreads Must Not Form Cycles")
+  case FieldSelections extends SpecRule("5.3.1 Field Selections")
+  case FieldSelectionMerging extends SpecRule("5.3.2 Field Selection Merging")
+  case LeafFieldSelections extends SpecRule("5.3.3 Leaf Field Selections")
+  case ArgumentNames extends SpecRule("5.4.1 Argument Names")
+  case ArgumentUniqueness extends SpecRule("5.4.2 Argument Uniqueness")
+  case RequiredArguments extends SpecRule("5.4.2.1 Required Arguments")
+  case DirectiveNames extends SpecRule("5.7.1 Directives Are Defined")
+  case DirectiveLocations extends SpecRule("5.7.2 Directives Are In Valid Locations")
+  case UniqueDirectivesPerLocation extends SpecRule("5.7.3 Directives Are Unique Per Location")
+  case VariableUniqueness extends SpecRule("5.8.1 Variable Uniqueness")
+  case VariablesAreInputTypes extends SpecRule("5.8.2 Variables Are Input Types")
+  case UndefinedVariables extends SpecRule("5.8.3 All Variable Uses Defined")
+  case Unsupported extends SpecRule("unsupported")
+}
+
+/** Validation conformance: Sangria applies the rules, and this suite tests them through Torpor.
   *
   * The fixture queries follow the examples of section 5 of the GraphQL specification, cross-checked against grackle's
   * conformance suites (`modules/core/src/test/scala/conformance/Validation*Suite.scala`, Apache 2.0). Each case names
@@ -95,11 +121,12 @@ class ValidationSuite extends munit.FunSuite {
       }
     }
 
+  /** `rule` is the part of the specification. `violation` is the name of the check that must refuse the query. */
   private def invalid(
       name: String,
       query: String,
-      rule: ValidationRule,
-      contains: String,
+      rule: SpecRule,
+      violation: String,
       schema: Schema = spec
   ): Unit =
     test(s"invalid: $name") {
@@ -107,8 +134,8 @@ class ValidationSuite extends munit.FunSuite {
         case Right(_)     =>
           fail(s"expected ${rule.label}, but the query was accepted")
         case Left(errors) =>
-          val matched = errors.toChain.exists(e => e.rule == rule && e.render.contains(contains))
-          assert(matched, s"expected ${rule.label} containing '$contains', got:\n${errorList(errors)}")
+          val matched = errors.toChain.exists(_.rule == violation)
+          assert(matched, s"expected $violation for ${rule.label}, got:\n${errorList(errors)}")
       }
     }
 
@@ -118,7 +145,7 @@ class ValidationSuite extends munit.FunSuite {
     "a type system definition in a query document",
     "type Foo { a: Int }",
     ExecutableDefinitions,
-    "found: object type"
+    "NonExecutableDefinition"
   )
 
   // 5.2.1.1 Operation Name Uniqueness
@@ -127,7 +154,7 @@ class ValidationSuite extends munit.FunSuite {
     "two operations with the same name",
     "query A { version } query A { version }",
     OperationNameUniqueness,
-    "operation 'A' is defined 2 times"
+    "DuplicateOperationName"
   )
 
   valid("two operations with different names", "query A { version } query B { version }")
@@ -138,7 +165,7 @@ class ValidationSuite extends munit.FunSuite {
     "an anonymous operation next to a named one",
     "{ version } query A { version }",
     LoneAnonymousOperation,
-    "anonymous operation must be the only operation"
+    "AnonOperationNotAlone"
   )
 
   valid("a lone anonymous operation", "{ version }")
@@ -149,14 +176,14 @@ class ValidationSuite extends munit.FunSuite {
     "a field the type does not define",
     "{ dog { meowVolume } }",
     FieldSelections,
-    "type 'Dog' has no field 'meowVolume'"
+    "UndefinedField"
   )
 
   invalid(
     "an alias cannot rename an undefined field to a defined one",
     "{ dog { barkVolume: kawVolume } }",
     FieldSelections,
-    "has no field 'kawVolume'"
+    "UndefinedField"
   )
 
   valid("an alias may rename a defined field", "{ dog { name: nickname } }")
@@ -167,15 +194,17 @@ class ValidationSuite extends munit.FunSuite {
     "a field selection on a union selects a member field directly",
     "{ catOrDog { name } }",
     FieldSelections,
-    "type 'CatOrDog' has no field 'name'"
+    "UndefinedField"
   )
 
   invalid(
-    "introspection is explicitly unsupported",
-    "{ __schema { types { name } } }",
+    "an introspection field next to a field that a source resolves",
+    "{ __schema { types { name } } version }",
     Unsupported,
-    "not implemented yet"
+    "Unsupported"
   )
+
+  valid("a query of introspection fields alone", "{ __schema { types { name } } __typename }")
 
   // 5.3.2 Field Selection Merging (partial: arguments and response keys, not cross-fragment)
 
@@ -183,14 +212,14 @@ class ValidationSuite extends munit.FunSuite {
     "the same response key with different arguments",
     """{ search(term: "a") { name } search(term: "b") { name } }""",
     FieldSelectionMerging,
-    "selected twice with different arguments"
+    "SelectionConflict"
   )
 
   invalid(
     "one alias for two different fields",
     "{ dog { x: name x: nickname } }",
     FieldSelectionMerging,
-    "response key 'x' is used for both 'name' and 'nickname'"
+    "SelectionConflict"
   )
 
   valid("the same field twice with the same arguments", """{ search(term: "a") { name } search(term: "a") { name } }""")
@@ -201,10 +230,10 @@ class ValidationSuite extends munit.FunSuite {
     "a selection set on a scalar",
     "{ dog { name { length } } }",
     LeafFieldSelections,
-    "must not have a selection set"
+    "NoSubselectionAllowed"
   )
 
-  invalid("an object field without a selection set", "{ dog }", LeafFieldSelections, "must have a selection set")
+  invalid("an object field without a selection set", "{ dog }", LeafFieldSelections, "RequiredSubselection")
 
   valid("an object field with a selection set", "{ dog { name } }")
 
@@ -214,14 +243,14 @@ class ValidationSuite extends munit.FunSuite {
     "an argument the field does not define",
     """{ search(term: "a", nope: 1) { name } }""",
     ArgumentNames,
-    "has no argument 'nope'"
+    "UnknownArg"
   )
 
   invalid(
     "an argument the directive does not define",
     "{ dog { name @include(if: true, nope: 1) } }",
     ArgumentNames,
-    "has no argument 'nope'"
+    "UnknownDirectiveArg"
   )
 
   valid("a defined argument", """{ search(term: "a") { name } }""")
@@ -232,23 +261,23 @@ class ValidationSuite extends munit.FunSuite {
     "the same argument twice",
     """{ search(term: "a", term: "b") { name } }""",
     ArgumentUniqueness,
-    "has argument 'term' 2 times"
+    "DuplicateArgName"
   )
 
   // 5.4.2.1 Required Arguments
 
-  invalid("a required argument omitted", "{ search { name } }", RequiredArguments, "requires argument 'term'")
+  invalid("a required argument omitted", "{ search { name } }", RequiredArguments, "MissingFieldArg")
   invalid(
     "a required argument omitted on a nested field",
     "{ dog { doesKnowCommand } }",
     RequiredArguments,
-    "requires argument 'dogCommand'"
+    "MissingFieldArg"
   )
   invalid(
     "a required directive argument omitted",
     "{ dog { name @skip } }",
     RequiredArguments,
-    "requires argument 'if'"
+    "MissingFieldArg"
   )
 
   valid("a non-null argument with a default may be omitted", "{ withDefault }")
@@ -259,7 +288,7 @@ class ValidationSuite extends munit.FunSuite {
     "two fragments with the same name",
     "fragment F on Dog { name } fragment F on Dog { nickname } { dog { ...F } }",
     FragmentNameUniqueness,
-    "fragment 'F' is defined 2 times"
+    "DuplicateFragmentName"
   )
 
   // 5.5.1.2 Fragment Spread Type Existence
@@ -268,28 +297,28 @@ class ValidationSuite extends munit.FunSuite {
     "a fragment on a type that does not exist",
     "fragment F on Nope { name } { dog { ...F } }",
     FragmentTypeExistence,
-    "type condition 'Nope', which is not defined"
+    "UnknownType"
   )
 
   invalid(
     "a fragment on a scalar",
     "fragment F on String { length } { dog { ...F } }",
     FragmentTypeExistence,
-    "which is a scalar, not a composite type"
+    "FragmentOnNonCompositeError"
   )
 
   invalid(
     "a spread of an undefined fragment",
     "{ dog { ...Nope } }",
     FragmentTypeExistence,
-    "fragment 'Nope' is not defined"
+    "UnknownFragment"
   )
 
   invalid(
     "an inline fragment on a scalar",
     "{ dog { ... on String { length } } }",
     FragmentTypeExistence,
-    "which is a scalar, not a composite type"
+    "InlineFragmentOnNonCompositeError"
   )
 
   valid("a fragment spread of a defined fragment", "fragment F on Dog { name } { dog { ...F } }")
@@ -302,10 +331,10 @@ class ValidationSuite extends munit.FunSuite {
     "two fragments spreading each other",
     "fragment A on Dog { ...B } fragment B on Dog { ...A } { dog { ...A } }",
     FragmentCycles,
-    "form a cycle"
+    "CycleError"
   )
 
-  invalid("a fragment spreading itself", "fragment A on Dog { ...A } { dog { ...A } }", FragmentCycles, "form a cycle")
+  invalid("a fragment spreading itself", "fragment A on Dog { ...A } { dog { ...A } }", FragmentCycles, "CycleError")
 
   valid(
     "a diamond-shaped fragment graph",
@@ -314,22 +343,27 @@ class ValidationSuite extends munit.FunSuite {
 
   // 5.7.1 / 5.7.2 / 5.7.3 Directives
 
-  invalid("an undefined directive", "{ dog { name @nope } }", DirectiveNames, "directive '@nope' is not defined")
+  invalid("an undefined directive", "{ dog { name @nope } }", DirectiveNames, "UnknownDirective")
 
-  invalid("a directive on an operation", "query @skip(if: true) { dog { name } }", DirectiveLocations, "not allowed")
+  invalid(
+    "a directive on an operation",
+    "query @skip(if: true) { dog { name } }",
+    DirectiveLocations,
+    "MisplacedDirective"
+  )
 
   invalid(
     "the same directive twice on one location",
     "{ dog { name @skip(if: true) @skip(if: false) } }",
     UniqueDirectivesPerLocation,
-    "applied 2 times"
+    "DuplicateDirective"
   )
 
   invalid(
-    "an unimplemented directive fails loudly",
+    "a directive that the schema does not have",
     "{ dog { name @defer } }",
-    Unsupported,
-    "'@defer' is not implemented yet"
+    DirectiveNames,
+    "UnknownDirective"
   )
 
   valid("a directive in a valid location", "{ dog { name @include(if: true) } }")
@@ -340,7 +374,7 @@ class ValidationSuite extends munit.FunSuite {
     "the same variable defined twice",
     "query Q($a: Int, $a: String) { version }",
     VariableUniqueness,
-    "variable '$a' is defined 2 times"
+    "DuplicateVariable"
   )
 
   // 5.8.2 Variables Are Input Types
@@ -349,14 +383,14 @@ class ValidationSuite extends munit.FunSuite {
     "a variable of an object type",
     "query Q($d: Dog) { dog { name } }",
     VariablesAreInputTypes,
-    "which is a object, not an input type"
+    "NonInputTypeOnVar"
   )
 
   invalid(
     "a variable of an undefined type",
     "query Q($d: Nope) { dog { name } }",
     VariablesAreInputTypes,
-    "which is not defined"
+    "UnknownType"
   )
 
   valid("a variable of an enum type", "query Q($cmd: DogCommand!) { dog { doesKnowCommand(dogCommand: $cmd) } }")
@@ -368,14 +402,14 @@ class ValidationSuite extends munit.FunSuite {
     "an undefined variable",
     "query Q { dog { doesKnowCommand(dogCommand: $cmd) } }",
     UndefinedVariables,
-    "variable '$cmd' is used but not defined by operation 'Q'"
+    "UndefinedVarByOp"
   )
 
   invalid(
     "an undefined variable used only inside a spread fragment",
     "query Q { dog { ...F } } fragment F on Dog { doesKnowCommand(dogCommand: $cmd) }",
     UndefinedVariables,
-    "variable '$cmd' is used but not defined"
+    "UndefinedVarByOp"
   )
 
   valid(
@@ -391,7 +425,7 @@ class ValidationSuite extends munit.FunSuite {
     "a mutation when the schema has no mutation root",
     "mutation { a }",
     OperationType,
-    "no mutation root type",
+    "OperationType",
     schema = plain
   )
 
@@ -405,17 +439,25 @@ class ValidationSuite extends munit.FunSuite {
 
   test("an operationName is required when the document has several operations") {
     val result = Executable.validate(spec, "query A { version } query B { version }", None)
-    assert(result.left.exists(_.toChain.exists(_.rule == OperationSelection)))
+    assert(result.left.exists(_.toChain.exists(_.rule == ValidationError.OperationSelection)))
   }
 
   test("an unknown operationName is an error") {
     val result = Executable.validate(spec, "query A { version }", Some("Nope"))
-    assert(result.left.exists(_.toChain.exists(e => e.rule == OperationSelection && e.render.contains("'Nope'"))))
+    assert(
+      result.left.exists(
+        _.toChain.exists(e => e.rule == ValidationError.OperationSelection && e.render.contains("'Nope'"))
+      )
+    )
   }
 
   test("subscriptions are rejected as unimplemented") {
     val result = Executable.validate(spec, "subscription { version }")
-    assert(result.left.exists(_.toChain.exists(e => e.rule == Unsupported && e.render.contains("subscriptions"))))
+    assert(
+      result.left.exists(
+        _.toChain.exists(e => e.rule == ValidationError.Unsupported && e.render.contains("subscriptions"))
+      )
+    )
   }
 
   // the pet shop query from the pitch, as the planner will receive it

@@ -6,8 +6,8 @@ import cats.syntax.all._
 import com.comcast.ip4s.*
 import net.andimiller.torpor.examples.esi.client.*
 import net.andimiller.torpor.http.TorporHttp
+import net.andimiller.torpor.core.{Binding, Bindings}
 import net.andimiller.torpor.macros.schema
-import net.andimiller.torpor.schema.Schema
 import net.andimiller.torpor.source.*
 import org.http4s.ember.client.EmberClientBuilder
 import org.http4s.ember.server.EmberServerBuilder
@@ -22,19 +22,22 @@ import org.http4s.server.Router
   */
 object EsiGraphQL {
 
-  // ESI ids are numbers, so every `ID` argument decodes as a Long; the macro reads this where the SDL is written
-  given Scalar["ID", Long]()
+  // ESI ids are numbers. Each fragment reads its `ID` arguments as a Long, and a result field of `ID` can be a Long
+  private val idAsLong = Bindings(Binding.scalar["ID", Long], Binding.result["ID", Long])
 
   val characters =
-    schema"""type Character { id: ID! name: String! }
+    schema
+      .binds(idAsLong)
+      .definition("""type Character { id: ID! name: String! }
       |extend type Query {
       |  character(id: ID, name: String): Character
       |  characters(ids: [ID!]!): [Character!]!
       |}
-      |"""
+      |""".stripMargin)
 
-  // Each source's type records what its resolvers produce and decode, so `torpor` below can check, when this
-  // compiles, that every keyed field can read its key from whatever another source produces for its parent.
+  // The type of each source records what its resolvers return and what they read as a parent. So `server` below
+  // checks, when this compiles, that each result fits its SDL type, and that each key function reads the Scala type
+  // that another source returns for its parent. The Scala types are those of the ESI client: they need no codec here.
 
   /** Owns `Character`: both roots produce `Character` values as `EsiCharacter`. */
   def charactersSource(api: EsiApi[IO]) =
@@ -44,7 +47,7 @@ object EsiGraphQL {
           case (Some(id), None)   => api.characters(NonEmptyList.one(id)).map(_.get(id))
           case (None, Some(name)) =>
             api.characterIdByName(name).flatMap {
-              case None     => IO.pure(None)
+              case None     => IO.pure(Option.empty[EsiCharacter])
               case Some(id) => api.characters(NonEmptyList.one(id)).map(_.get(id))
             }
           case _                  =>
@@ -54,21 +57,23 @@ object EsiGraphQL {
       // one characters call, however many ids: the corporation node below then batches too
       resolver.root[IO](characters.Query.characters) { args =>
         NonEmptyList.fromList(args.ids) match {
-          case None      => IO.pure(Nil)
+          case None      => IO.pure(List.empty[EsiCharacter])
           case Some(ids) => api.characters(ids).map(byId => args.ids.flatMap(byId.get))
         }
       }
     )
 
   val universe =
-    schema"""type Corporation { id: ID! name: String! ticker: String! }
+    schema
+      .binds(idAsLong)
+      .definition("""type Corporation { id: ID! name: String! ticker: String! }
       |type Alliance { id: ID! name: String! ticker: String! }
       |type Region { id: ID! name: String! }
       |extend type Character { corporation: Corporation! }
       |extend type Corporation { alliance: Alliance }
       |extend type SolarSystem { constellation: Constellation! }
       |extend type Constellation { region: Region! }
-      |"""
+      |""".stripMargin)
 
   /** Hydrates `Character.corporation` from each character's `corporationId`, `Corporation.alliance` likewise, and the
     * route's systems down to their region.
@@ -82,8 +87,8 @@ object EsiGraphQL {
         .batch((_, ids: NonEmptyList[Long]) => api.corporations(ids)),
       // ESI gives a corporation zero or one alliance: an optional key resolves to null, never to an error
       resolver
-        .optionalField[IO](universe.Corporation.alliance)
-        .key((corporation: EsiCorporation) => corporation.allianceId)
+        .field[IO](universe.Corporation.alliance)
+        .optionalKey((corporation: EsiCorporation) => corporation.allianceId)
         .batch((_, ids: NonEmptyList[Long]) => api.alliances(ids)),
       // one constellations call per level, however many systems are on the route
       resolver
@@ -103,10 +108,12 @@ object EsiGraphQL {
   // that is several levels deep. The two types it returns are defined here; the fields that hydrate them are extensions
   // in `universe`, which is what makes them plan nodes rather than inline reads.
   val routes =
-    schema"""type SolarSystem { id: ID! name: String! }
+    schema
+      .binds(idAsLong)
+      .definition("""type SolarSystem { id: ID! name: String! }
       |type Constellation { id: ID! name: String! }
       |extend type Query { route(origin: ID!, destination: ID!, flag: String): [SolarSystem!] }
-      |"""
+      |""".stripMargin)
 
   /** Owns the route lookup: the root produces `SolarSystem` values as `EsiSolarSystem`. */
   def routesSource(api: EsiApi[IO]) =
@@ -124,14 +131,9 @@ object EsiGraphQL {
       }
     )
 
-  def torpor(api: EsiApi[IO]): Torpor[IO] =
-    Torpor[IO](universeSource(api), charactersSource(api), routesSource(api))
-
-  def schema(api: EsiApi[IO]): Schema =
-    torpor(api).schema.fold(
-      errors => throw new IllegalStateException(errors.toChain.toList.map(_.render).mkString("; ")),
-      identity
-    )
+  /** The sources, composed in any order. This compiles, or the sources are wrong: no step at startup can fail. */
+  def server(api: EsiApi[IO]): Torpor[IO] =
+    Torpor[IO]((universeSource(api), charactersSource(api), routesSource(api)))
 }
 
 /** `sbt "esi/run"`, then POST to http://localhost:8080/graphql:
@@ -151,17 +153,15 @@ object Main extends IOApp {
       .use { client =>
         val api = EsiApi.http[IO](client, EsiConfig(userAgent = "torpor-example/0.1 (github.com/andimiller/torpor)"))
 
-        EsiGraphQL.torpor(api).startup.flatMap { case (torpor, schema) =>
-          EmberServerBuilder
-            .default[IO]
-            .withHost(host"0.0.0.0")
-            .withPort(port"8080")
-            .withHttpApp(
-              Router("/" -> (TorporHttp.routes(torpor, schema) <+> ExplainRoute.routes(schema))).orNotFound
-            )
-            .build
-            .useForever
-        }
+        val server = EsiGraphQL.server(api)
+
+        EmberServerBuilder
+          .default[IO]
+          .withHost(host"0.0.0.0")
+          .withPort(port"8080")
+          .withHttpApp(Router("/" -> (TorporHttp.routes(server) <+> ExplainRoute.routes(server))).orNotFound)
+          .build
+          .useForever
       }
       .handleErrorWith(error => IO.println(error.getMessage).as(ExitCode.Error))
 }

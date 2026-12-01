@@ -10,17 +10,18 @@ import org.typelevel.ci.CIString
 
 final class TorporHttpSuite extends munit.CatsEffectSuite {
 
-  private val sdl = schema"""extend type Query { hello(name: String): String }"""
+  private val sdl = schema.definition("""extend type Query { hello(name: String): String! whoami: String! }""")
 
-  private val source = Source[IO]("greetings", sdl)(
-    resolver.root[IO](sdl.Query.hello) { args =>
-      IO(s"hello ${args.name.getOrElse("world")}")
-    }
+  private def torpor(whoami: IO[String]): Torpor[IO] = Torpor[IO](
+    Source[IO]("greetings", sdl)(
+      (
+        resolver.root[IO](sdl.Query.hello)(args => IO(s"hello ${args.name.getOrElse("world")}")),
+        resolver.root[IO](sdl.Query.whoami)(_ => whoami)
+      )
+    )
   )
 
-  private val torpor = Torpor[IO](source)
-  private val schema = torpor.schema.fold(errors => fail(errors.toChain.toList.map(_.render).mkString("; ")), identity)
-  private val app    = TorporHttp.routes(torpor, schema).orNotFound
+  private val app = TorporHttp.routes(torpor(IO.pure("anonymous"))).orNotFound
 
   private def post(body: String): IO[(Status, Json)] = {
     implicit val json: EntityDecoder[IO, Json] = jsonDecoder[IO]
@@ -65,20 +66,17 @@ final class TorporHttpSuite extends munit.CatsEffectSuite {
     post("""{"query":"{ nope }"}""").map { case (status, json) =>
       assertEquals(status, Status.Ok)
       assert(json.hcursor.downField("data").focus.isEmpty)
-      assert(json.noSpaces.contains("5.3.1"), json.noSpaces)
+      assert(json.noSpaces.contains("Cannot query field 'nope'"), json.noSpaces)
     }
   }
 
   test("a request context set before the query reaches a resolver through IOLocal") {
     IOLocal[Option[String]](None).flatMap { local =>
-      val sdl    = schema"""extend type Query { whoami: String }"""
-      val source = Source[IO]("context", sdl)(
-        resolver.root[IO](sdl.Query.whoami) { _ => local.get.map(_.getOrElse("anonymous")) }
-      )
-      val torpor = Torpor[IO](source)
-      val schema = torpor.schema.fold(errors => fail(errors.toChain.toList.map(_.render).mkString("; ")), identity)
-      val app    = TorporHttp
-        .routes(torpor, schema, request => local.set(request.headers.get(CIString("X-Workspace")).map(_.head.value)))
+      val app = TorporHttp
+        .routes(
+          torpor(local.get.map(_.getOrElse("anonymous"))),
+          request => local.set(request.headers.get(CIString("X-Workspace")).map(_.head.value))
+        )
         .orNotFound
 
       implicit val json: EntityDecoder[IO, Json] = jsonDecoder[IO]
@@ -94,8 +92,8 @@ final class TorporHttpSuite extends munit.CatsEffectSuite {
   }
 
   test("a missing limit is reported as a GraphQL error") {
-    val limited                                = Torpor[IO](source).withLimits(Planner.Limits(maxDepth = 0))
-    val limitedApp                             = TorporHttp.routes(limited, schema).orNotFound
+    val limited                                = torpor(IO.pure("anonymous")).withLimits(Planner.Limits(maxDepth = 0))
+    val limitedApp                             = TorporHttp.routes(limited).orNotFound
     implicit val json: EntityDecoder[IO, Json] = jsonDecoder[IO]
     limitedApp
       .run(Request[IO](Method.POST, Uri.unsafeFromString("/graphql")).withEntity("""{"query":"{ hello }"}"""))
