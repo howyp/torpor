@@ -27,6 +27,7 @@ enum SpecRule(val label: String) {
   case VariableUniqueness extends SpecRule("5.8.1 Variable Uniqueness")
   case VariablesAreInputTypes extends SpecRule("5.8.2 Variables Are Input Types")
   case UndefinedVariables extends SpecRule("5.8.3 All Variable Uses Defined")
+  case VariableUsages extends SpecRule("5.8.5 All Variable Usages Are Allowed")
   case Unsupported extends SpecRule("unsupported")
 }
 
@@ -160,6 +161,13 @@ class ValidationSuite extends munit.FunSuite {
   valid("two operations with different names", "query A { version } query B { version }")
 
   // 5.2.2.1 Lone Anonymous Operation
+
+  invalid(
+    "two anonymous operations",
+    "{ version } { dog { name } }",
+    LoneAnonymousOperation,
+    "AnonOperationNotAlone"
+  )
 
   invalid(
     "an anonymous operation next to a named one",
@@ -416,6 +424,24 @@ class ValidationSuite extends munit.FunSuite {
     "a variable defined by the operation and used inside a spread fragment",
     "query Q($cmd: DogCommand!) { dog { ...F } } fragment F on Dog { doesKnowCommand(dogCommand: $cmd) }"
   )
+
+  // 5.8.5 All Variable Usages Are Allowed
+
+  invalid(
+    "a variable of a type that its position does not take",
+    "query Q($term: Int) { search(term: $term) { name } }",
+    VariableUsages,
+    "BadVarPosition"
+  )
+
+  invalid(
+    "a nullable variable in a non-null position",
+    "query Q($term: String) { search(term: $term) { name } }",
+    VariableUsages,
+    "BadVarPosition"
+  )
+
+  valid("a nullable variable in a non-null position that has a default", "query Q($x: Int) { withDefault(x: $x) }")
 
   // operation type and operation selection
 

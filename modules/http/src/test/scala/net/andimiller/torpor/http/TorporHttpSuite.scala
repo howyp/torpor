@@ -118,6 +118,14 @@ final class TorporHttpSuite extends munit.CatsEffectSuite {
     }
   }
 
+  // The route reads variables that are not an object as no variables, so the client is not told about its mistake.
+  test("variables that are not a JSON object are a 400".fail) {
+    post("""{"query":"query Q($n: String) { hello(name: $n) }","variables":"n=Ada"}""").map { case (status, json) =>
+      assertEquals(status, Status.BadRequest)
+      assert(json.noSpaces.contains("variables"), json.noSpaces)
+    }
+  }
+
   test("only POST /graphql is routed") {
     app.run(Request[IO](Method.GET, Uri.unsafeFromString("/graphql"))).map { response =>
       assertEquals(response.status, Status.NotFound)
