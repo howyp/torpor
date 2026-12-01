@@ -68,6 +68,8 @@ The four rules that Torpor adds:
 | `optionalKey`: a parent that can have no key | yes |
 | `resolver.suspending`: a root field that can stop the run | yes |
 | A result is a Scala value with no codec. Torpor reads the members that the SDL declares. | yes |
+| A field held by a case field, or by a public member with no parameters: a `val`, a `def`, or a forwarder that `export` makes | yes |
+| A result of an object type that is not a case class | no: a compile error |
 | A member that the SDL does not declare, for use as a key | yes |
 | A result field of a built-in scalar is its own Scala type: `Int`, `Double`, `String` or `Boolean`. `Short`, `Byte` and `Float` are also accepted. | yes |
 | A domain type for a built-in scalar, with a `Binding.result` | yes |

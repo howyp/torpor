@@ -26,10 +26,13 @@ object Bad {
   final case class WrongNull(id: String, name: Option[String], tags: List[String])
   final case class WrongList(id: String, name: String, tags: String)
   final case class WrongLeaf(id: String, name: Int, tags: List[String])
+  final case class HiddenName(id: String, tags: List[String]) {
+    private def name: String = "Rex"
+  }
   final case class ListForLeaf(id: String, name: List[String], tags: List[String])
   // a domain type that an encoder writes as a String: this one is right
   final case class PetName(first: String, last: String)
-  object PetName { given io.circe.Encoder[PetName] = io.circe.Encoder[String].contramap(n => s"${n.first} ${n.last}") }
+  object PetName                                              { given io.circe.Encoder[PetName] = io.circe.Encoder[String].contramap(n => s"${n.first} ${n.last}") }
   final case class DomainLeaf(id: String, name: PetName, tags: List[String], ownerId: String)
   final case class NoCodec(id: String, name: String, tags: List[String])
   final class NotACaseClass(val id: String, val name: String, val tags: List[String])
@@ -41,6 +44,7 @@ object Bad {
   val wrongNull     = petsAs(WrongNull("1", None, Nil))
   val wrongList     = petsAs(WrongList("1", "Rex", ""))
   val wrongLeaf     = petsAs(WrongLeaf("1", 1, Nil))
+  val hiddenName    = petsAs(HiddenName("1", Nil))
   val listForLeaf   = petsAs(ListForLeaf("1", Nil, Nil))
   val domainLeaf    = petsAs(DomainLeaf("1", PetName("Rex", "Barker"), Nil, "o1"))
   val notACaseClass = petsAs(new NotACaseClass("1", "Rex", Nil))

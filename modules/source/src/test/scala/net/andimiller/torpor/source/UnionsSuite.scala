@@ -76,6 +76,33 @@ object UnionsFixture {
       )
     )
   )
+
+  // what every item has, in one value that each class exports: the fields of `Item` are members, not case fields. A
+  // case class is a `Product`, so the export names its fields rather than taking all of its members.
+  final case class Common(id: String, title: String)
+  sealed trait Item {
+    val common: Common
+    export common.{id, title}
+  }
+  final case class Book(common: Common, pages: Int) extends Item
+  final case class Film(common: Common)             extends Item {
+    def minutes: Int = 90
+  }
+
+  val itemsSdl = schema.definition("""
+    interface Item { id: ID! title: String! }
+    type Book implements Item { id: ID! title: String! pages: Int! }
+    type Film implements Item { id: ID! title: String! minutes: Int! }
+    extend type Query { items: [Item!]! }
+    """)
+
+  val items: Torpor[IO] = Torpor[IO](
+    Source[IO]("items", itemsSdl)(
+      resolver.root[IO](itemsSdl.Query.items)(_ =>
+        IO.pure(List[Item](Book(Common("b1", "Dune"), 412), Film(Common("f1", "Alien"))))
+      )
+    )
+  )
 }
 
 /** Unions and interfaces: a fragment on a member, `__typename` at each level, and a union inside a union. */
@@ -111,6 +138,16 @@ final class UnionsSuite extends munit.CatsEffectSuite {
     Run(extended, "{ expression { ... on And { count } } }").map { response =>
       assertEquals(response.data.hcursor.downField("expression").get[Int]("count").toOption, Some(2))
       assertEquals(response.errors.toList, Nil)
+    }
+  }
+
+  test("a field is read from an exported member or a def, not only from a case field") {
+    Run(items, "{ items { id title ... on Book { pages } ... on Film { minutes } } }").map { response =>
+      assertEquals(response.errors.toList, Nil)
+      val items = response.data.hcursor.downField("items").values.map(_.toList).getOrElse(Nil)
+      assertEquals(items.flatMap(_.hcursor.get[String]("title").toOption), List("Dune", "Alien"))
+      assertEquals(items.flatMap(_.hcursor.get[Int]("pages").toOption), List(412))
+      assertEquals(items.flatMap(_.hcursor.get[Int]("minutes").toOption), List(90))
     }
   }
 

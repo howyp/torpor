@@ -164,6 +164,14 @@ final class CompileErrorsSuite extends munit.FunSuite {
     )
   }
 
+  test("a private member does not hold a field, so the class does not fit") {
+    check(
+      "a private member with the name of a field",
+      typeCheckErrors("Torpor[IO]((Bad.hiddenName, Bad.ownersGood))"),
+      "HiddenName has no field `name`"
+    )
+  }
+
   test("two mistakes give two messages, in one compile error") {
     checkAll(
       "a class that does not fit, and a result that does not fit",

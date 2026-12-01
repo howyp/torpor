@@ -340,6 +340,27 @@ object ComposeMacro {
     def checkLeaf(scala: TypeRepr, named: String, at: String): Unit =
       leafOf(scala, named, at).left.foreach(errors += _)
 
+    /** The member of a class that holds a field of its SDL type: a case field, or else a public member with no
+      * parameters, such as a `val`, a `def`, or a forwarder that `export` makes. So a class can hold the fields that
+      * its SDL type inherits in one value that it exports.
+      */
+    def fieldMember(cls: TypeRepr, name: String): Option[Symbol] = {
+      // the members of these classes are not fields of an SDL type, whatever their names
+      val notFields = Set("scala.Any", "java.lang.Object", "scala.Product", "scala.Equals")
+      val symbol    = cls.typeSymbol
+      symbol.caseFields.find(_.name == name).orElse {
+        (symbol.fieldMember(name) :: symbol.methodMember(name)).find { member =>
+          member.exists && member.paramSymss.isEmpty && !notFields(member.owner.fullName) &&
+          !member.flags.is(Flags.Private) && !member.flags.is(Flags.Protected) && member.privateWithin.isEmpty
+        }
+      }
+    }
+
+    /** The type of a field's member: what a parameterless `def` returns, widened from the singleton type that a
+      * forwarder of `export` has, such as `common.id.type`, to the type of the value.
+      */
+    def fieldType(cls: TypeRepr, member: Symbol): TypeRepr = cls.memberType(member).widenByName.widen
+
     def checkComposite(scala: TypeRepr, sdl: SdlTypeDef, at: String): Unit = {
       val symbol = scala.dealias.typeSymbol
       if (sdl.kind == TypeKind.ObjectType) {
@@ -357,10 +378,10 @@ object ComposeMacro {
               bound((sdl.name, symbol.fullName)) = (scala.dealias, sdl)
               val before = errors.size
               sdl.fields.filterNot(_.fromExtension).foreach { field =>
-                symbol.caseFields.find(_.name == field.name) match {
+                fieldMember(scala, field.name) match {
                   case None         =>
                     errors += s"$at: the SDL type ${sdl.name} declares `${field.name}: ${render(field.tpe)}`, but ${scala.name} has no field `${field.name}`"
-                  case Some(member) => checkValue(scala.memberType(member), field.tpe, s"$at.${field.name}")
+                  case Some(member) => checkValue(fieldType(scala, member), field.tpe, s"$at.${field.name}")
                 }
               }
               if (errors.size > before) misfits += symbol.fullName
@@ -573,8 +594,8 @@ object ComposeMacro {
       scala.asType match {
         case '[c] =>
           val fields       = sdl.fields.filterNot(_.fromExtension).flatMap { field =>
-            scala.typeSymbol.caseFields.find(_.name == field.name).map { member =>
-              val memberType                   = scala.memberType(member)
+            fieldMember(scala, field.name).map { member =>
+              val memberType                   = fieldType(scala, member)
               def read(value: Expr[Any]): Term = Select('{ $value.asInstanceOf[c] }.asTerm, member)
               val access: Expr[FieldAccess]    =
                 if (isLeaf(field.tpe.named))
