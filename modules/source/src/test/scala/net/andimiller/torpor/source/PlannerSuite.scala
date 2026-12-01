@@ -189,6 +189,23 @@ class PlannerSuite extends munit.FunSuite {
     assertEquals(plan.nodes.head.args, List(Argument("first", Value.IntValue(20))))
   }
 
+  test("an enum value in a variable is the string that JSON gives, and the plan has it as an enum value") {
+    val plan = planOf(
+      """query Q($species: Species!) { adoptionReport(species: $species) { adoptions } }""",
+      Map("species" -> Value.StringValue("CAT"))
+    )
+    assertEquals(plan.nodes.head.args, List(Argument("species", Value.EnumValue("CAT"))))
+  }
+
+  test("a string that is not a value of the enum is refused in a variable") {
+    val problems = planErrors(
+      """query Q($species: Species!) { adoptionReport(species: $species) { adoptions } }""",
+      Map("species" -> Value.StringValue("DRAGON"))
+    )
+    assertEquals(problems.map(_.kind), List(PlanErrorKind.InvalidValue))
+    assert(problems.head.render.contains("$species"), problems.head.render)
+  }
+
   test("a nullable variable with no value leaves its argument out") {
     val plan = planOf("""query Q($species: Species) { pets(species: $species) { name } }""")
     assertEquals(plan.nodes.head.args, List(Argument("first", Value.IntValue(20))))
@@ -196,8 +213,8 @@ class PlannerSuite extends munit.FunSuite {
 
   test("a missing variable with no default anywhere is an error") {
     val problems = planErrors("""query Q($species: Species!) { adoptionReport(species: $species) { adoptions } }""")
-    assertEquals(problems.map(_.kind), List(PlanErrorKind.MissingVariable))
-    assert(problems.head.render.contains("variable '$species'"))
+    assertEquals(problems.map(_.kind), List(PlanErrorKind.InvalidValue))
+    assert(problems.head.render.contains("$species"))
   }
 
   test("duplicate selections with the same response key merge into one node") {
@@ -284,17 +301,19 @@ class PlannerSuite extends munit.FunSuite {
     )
   }
 
-  test("fragment expansion can create a merge conflict the validator cannot see") {
-    val problems = planErrors("""
+  test("a merge conflict that a fragment creates is refused by validation, before the planner") {
+    val refused = Executable.validate(
+      schema,
+      """
       |{
       |  pets(first: 3) { name }
       |  ...more
       |}
       |fragment more on Query { pets(first: 4) { name } }
-      |""".stripMargin)
+      |""".stripMargin
+    )
 
-    assertEquals(problems.map(_.kind).distinct, List(PlanErrorKind.MergeConflict))
-    assert(problems.head.render.contains("different arguments"))
+    assertEquals(refused.left.map(_.toChain.toList.map(_.rule).distinct), Left(List("SelectionConflict")))
   }
 
   test("a leaf root field still needs a node") {

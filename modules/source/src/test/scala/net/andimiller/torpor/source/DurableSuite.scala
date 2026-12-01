@@ -1,209 +1,237 @@
 package net.andimiller.torpor.source
 
-import cats.effect.IO
-import cats.effect.unsafe.IORuntime
-import cats.syntax.all._
+import cats.effect.{Deferred, IO}
+import cats.syntax.all.*
 import io.circe.{Decoder, Encoder, Json}
+import io.circe.parser.parse
 import net.andimiller.torpor.core.Step
 import net.andimiller.torpor.macros.schema
-import net.andimiller.torpor.schema.{Schema, SdlFragment}
-import net.andimiller.torpor.snapshot.*
+import net.andimiller.torpor.snapshot.{RunId, SnapshotStore, StoreError, StoredRun}
+import net.andimiller.torpor.source.{DurableTorpor, Planner, ResumeError, RunOutcome, Source, Torpor, resolver}
 
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
 
-final case class DurableReport(species: String, adoptions: Int) derives Encoder.AsObject, Decoder
-final case class DurablePet(id: String, name: String) derives Encoder.AsObject, Decoder
+object DurableFixture {
 
-final class DurableSuite extends munit.FunSuite {
-  import cats.effect.unsafe.implicits.global
+  // a durable server needs a codec for each result type: the compiler asks for these
+  final case class Pet(id: String, name: String) derives Encoder.AsObject, Decoder
+  final case class Report(species: String, adoptions: Int) derives Encoder.AsObject, Decoder
 
-  private val petsSdl    = schema"""type Pet { id: ID! name: String! }
-                             |extend type Query { pets: [Pet!]! }
-                             |"""
-  private val reportsSdl = schema"""type AdoptionReport { species: Species! adoptions: Int! }
-                             |enum Species { DOG CAT }
-                             |extend type Query { adoptionReport(species: Species!): AdoptionReport! }
-                             |"""
+  val petsSdl = schema.definition("""
+    type Pet { id: ID! name: String! }
+    extend type Query { pets: [Pet!]! }
+    """)
 
-  private val query = """{ pets { name } adoptionReport(species: DOG) { adoptions } }"""
+  val reportsSdl = schema.definition("""
+    enum Species { DOG CAT }
+    type AdoptionReport { species: String! adoptions: Int! }
+    extend type Query { adoptionReport(species: Species!): AdoptionReport! }
+    """)
 
-  private final class Calls {
+  final class Calls {
     val pets   = new AtomicInteger(0)
     val resume = new AtomicInteger(0)
   }
 
-  private def torpor(calls: Calls): Torpor[IO] =
-    Torpor[IO](
-      Source[IO]("pets", petsSdl)(
-        resolver.root[IO](petsSdl.Query.pets) { _ =>
-          IO {
-            calls.pets.incrementAndGet()
-            List(DurablePet("p1", "Rex"))
-          }
+  /** `beforeResume` runs inside the resolver that resumes, so a test can hold a resume open. */
+  def reports(calls: Calls, beforeResume: IO[Unit]) =
+    Source[IO]("reports", reportsSdl)(
+      resolver.suspending[IO](reportsSdl.Query.adoptionReport) { args =>
+        IO.pure(Step.suspend[String](s"job-${args.species}"): Step[Report, String])
+      } { (handle: String, payload: Json) =>
+        beforeResume *> IO {
+          calls.resume.incrementAndGet()
+          Step.complete(Report(handle.stripPrefix("job-"), payload.hcursor.get[Int]("adoptions").getOrElse(0))): Step[
+            Report,
+            String
+          ]
         }
-      ),
-      Source[IO]("reports", reportsSdl)(
-        resolver.suspending[IO](reportsSdl.Query.adoptionReport) { args =>
-          IO(Step.suspend(s"job-${args.species}"))
-        } { (handle: String, payload: Json) =>
-          IO {
-            calls.resume.incrementAndGet()
-            val adoptions = payload.hcursor.get[Int]("adoptions").getOrElse(0)
-            Step.complete(DurableReport("DOG", adoptions))
-          }
-        }
+      }
+    )
+
+  def server(calls: Calls, beforeResume: IO[Unit] = IO.unit): DurableTorpor[IO] =
+    Torpor.durable[IO](
+      (
+        Source[IO]("pets", petsSdl)(
+          resolver.root[IO](petsSdl.Query.pets)(_ => IO { calls.pets.incrementAndGet(); List(Pet("p1", "Rex")) })
+        ),
+        reports(calls, beforeResume)
       )
     )
 
-  private def schemaOf(torpor: Torpor[IO]): Schema =
-    torpor.schema.fold(errors => fail(errors.toChain.toList.map(_.render).mkString("; ")), identity)
+  // the same server after a change of its schema: `Pet` has one more field
+  final case class NamedPet(id: String, name: String, nickname: Option[String]) derives Encoder.AsObject, Decoder
 
-  private final case class Suspended(runId: RunId, waiting: Map[String, Json], storedJson: Json, schema: Schema)
+  val changedPetsSdl = schema.definition("""
+    type Pet { id: ID! name: String! nickname: String }
+    extend type Query { pets: [Pet!]! }
+    """)
 
-  /** Phase one: plan, start, suspend, persist. Returns only what a database would hold. */
-  private def suspend(): Suspended = {
-    val calls = new Calls
-    val t     = torpor(calls)
-    val s     = schemaOf(t)
+  def changedServer(calls: Calls): DurableTorpor[IO] =
+    Torpor.durable[IO](
+      (
+        Source[IO]("pets", changedPetsSdl)(
+          resolver.root[IO](changedPetsSdl.Query.pets)(_ => IO.pure(List(NamedPet("p1", "Rex", None))))
+        ),
+        reports(calls, IO.unit)
+      )
+    )
+}
 
-    val program = for {
-      store     <- SnapshotStore.inMemory[IO]
-      durable   <- Durable[IO](t, store)
-      outcome   <- durable.start(s, query)
-      suspended <- IO.fromEither(
-                     outcome.leftMap(error => new RuntimeException(error.render.mkString("; "))).flatMap {
-                       case RunOutcome.Suspended(runId, waiting) => Right(runId -> waiting)
-                       case RunOutcome.Finished(response)        =>
-                         Left(new RuntimeException(s"expected a suspension, got ${response.data}"))
-                     }
-                   )
-      stored    <- store.load(suspended._1).map(_.getOrElse(fail("run was not stored")))
-    } yield Suspended(suspended._1, suspended._2, StoredRun.toJson(stored), s)
+/** Durable runs on the new code: a run suspends, is stored as JSON, and resumes with Scala values. */
+final class DurableSuite extends munit.CatsEffectSuite {
+  import DurableFixture.*
 
-    program.unsafeRunSync()
+  private val query = "{ pets { name } adoptionReport(species: DOG) { species adoptions } }"
+
+  private final case class Parked(runId: RunId, waiting: Map[String, Json], store: SnapshotStore[IO]) {
+    def payloads(adoptions: Int): Map[String, Json] =
+      waiting.map { case (node, _) => node -> Json.obj("adoptions" -> Json.fromInt(adoptions)) }
   }
 
-  /** Phase two: a fresh runtime, a fresh store, nothing but the encoded snapshot. */
-  private def resume(
-      state: Suspended,
-      payloads: Map[String, Json]
-  ): (Either[ResumeError, RunOutcome], Calls) = {
-    val calls = new Calls
-    val t     = torpor(calls)
-    val s     = schemaOf(t)
+  private def suspend(server: DurableTorpor[IO], store: SnapshotStore[IO]): IO[Parked] =
+    server.durable(store).start(query).map {
+      case Right(RunOutcome.Suspended(runId, waiting)) => Parked(runId, waiting, store)
+      case other                                       => fail(s"expected a suspended run, got $other")
+    }
 
-    val stored =
-      StoredRun.fromJson(state.storedJson).fold(error => fail(s"snapshot did not round trip: $error"), identity)
+  private def suspend(): IO[Parked] = SnapshotStore.inMemory[IO].flatMap(suspend(server(new Calls), _))
 
-    val program = for {
-      store   <- SnapshotStore.inMemory[IO]
-      _       <- store.create(state.runId, stored)
-      durable <- Durable[IO](t, store)
-      outcome <- durable.resume(s, state.runId, payloads)
-    } yield outcome
+  /** A store that holds only what a database holds: the stored run as a JSON string. */
+  private def copyThroughJson(parked: Parked): IO[SnapshotStore[IO]] =
+    for {
+      stored <- parked.store.load(parked.runId).map(_.getOrElse(fail("the run was not stored")))
+      text    = StoredRun.toJson(stored).noSpaces
+      read    = parse(text)
+                  .flatMap(StoredRun.fromJson(_).leftMap(new RuntimeException(_)))
+                  .fold(e => fail(e.getMessage), identity)
+      store  <- SnapshotStore.inMemory[IO]
+      _      <- store.create(parked.runId, read)
+    } yield store
 
-    val freshRuntime = IORuntime.builder().build()
-    try (program.unsafeRunSync()(freshRuntime), calls)
-    finally freshRuntime.shutdown()
-  }
-
-  test("a suspending resolver parks the run and hands back the handle") {
-    val state            = suspend()
-    assertEquals(state.waiting.size, 1)
-    val (nodeId, handle) = state.waiting.head
-    assert(handle.asString.contains("job-DOG"), handle.noSpaces)
-    assert(nodeId.nonEmpty)
-  }
-
-  test("the run resumes in a fresh runtime from nothing but the stored snapshot") {
-    val state            = suspend()
-    val (outcome, calls) =
-      resume(state, state.waiting.map { case (nodeId, _) => nodeId -> Json.obj("adoptions" -> Json.fromInt(7)) })
-
-    outcome match {
-      case Left(error)                             => fail(error.render)
-      case Right(RunOutcome.Suspended(_, waiting)) => fail(s"expected completion, still waiting on $waiting")
-      case Right(RunOutcome.Finished(response))    =>
-        val cursor = response.data.hcursor
-        // the resolved-before-suspension part came out of the snapshot, not from a second pets call
-        assertEquals(calls.pets.get, 0)
-        assertEquals(cursor.downField("pets").downArray.get[String]("name").toOption, Some("Rex"))
-        assertEquals(cursor.downField("adoptionReport").get[Int]("adoptions").toOption, Some(7))
-        assertEquals(calls.resume.get, 1)
-        assert(response.errors.isEmpty)
+  test("a resolver that suspends stores the run, and gives the handle") {
+    suspend().map { parked =>
+      assertEquals(parked.waiting.values.toList, List(Json.fromString("job-DOG")))
     }
   }
 
-  test("two webhooks racing for the same run: one wins, one conflicts, one downstream call") {
-    val state    = suspend()
-    val payloads = state.waiting.map { case (nodeId, _) => nodeId -> Json.obj("adoptions" -> Json.fromInt(3)) }
-
-    val calls  = new Calls
-    val t      = torpor(calls)
-    val s      = schemaOf(t)
-    val stored = StoredRun.fromJson(state.storedJson).fold(error => fail(error), identity)
-
-    val program = for {
-      store   <- SnapshotStore.inMemory[IO]
-      _       <- store.create(state.runId, stored)
-      durable <- Durable[IO](t, store)
-      results <- (durable.resume(s, state.runId, payloads), durable.resume(s, state.runId, payloads)).parTupled
-    } yield results
-
-    val (left, right) = program.unsafeRunSync()
-    val outcomes      = List(left, right)
-
-    assertEquals(outcomes.count(_.isRight), 1)
-    // The loser either lost the CAS (Conflict) or arrived after the winner deleted the run (NotFound). Both are a clean
-    // loss; what matters is that it did not run downstream work.
-    assertEquals(outcomes.count(_.isLeft), 1)
-    val loser = outcomes.collectFirst { case Left(error) => error }.get
-    assert(
-      loser match {
-        case ResumeError.Store(_: StoreError.Conflict) => true
-        case ResumeError.Store(_: StoreError.NotFound) => true
-        case _                                         => false
-      },
-      loser.render
-    )
-    assertEquals(calls.resume.get, 1, "only the winner may run downstream work")
+  test("a run id is random, so it is unique across processes and cannot be guessed") {
+    (suspend(), suspend()).tupled.map { case (first, second) =>
+      assertNotEquals(first.runId, second.runId)
+      assertEquals(UUID.fromString(first.runId.value).version, 4)
+    }
   }
 
-  test("a run planned against a different schema is refused") {
-    val state = suspend()
-
-    // a real schema change: the type gains a field, so the fingerprint moves
-    val drifted = Schema
-      .merge(
-        List(
-          SdlFragment(
-            "pets",
-            """type Pet { id: ID! name: String! nickname: String }
-                                                            |extend type Query { pets: [Pet!]! }
-                                                            |""".stripMargin
-          ),
-          SdlFragment("reports", reportsSdl.text)
+  test("the run resumes in a new server from the stored JSON only, with no second call for what was resolved") {
+    val calls = new Calls
+    for {
+      parked  <- suspend()
+      store   <- copyThroughJson(parked)
+      outcome <- server(calls).durable(store).resume(parked.runId, parked.payloads(7))
+      left    <- store.load(parked.runId)
+    } yield outcome match {
+      case Right(RunOutcome.Finished(response)) =>
+        assertEquals(calls.pets.get, 0, "the pets came from the snapshot")
+        assertEquals(calls.resume.get, 1)
+        assertEquals(
+          response.toJson,
+          parse("""{"data":{"pets":[{"name":"Rex"}],"adoptionReport":{"species":"DOG","adoptions":7}}}""").toOption.get
         )
-      )
-      .fold(errors => fail(errors.toChain.toList.map(_.render).mkString("; ")), identity)
+        assertEquals(left, None, "a finished run is deleted")
+      case other                                => fail(s"expected a finished run, got $other")
+    }
+  }
 
-    val payloads = state.waiting.map { case (nodeId, _) => nodeId -> Json.obj("adoptions" -> Json.fromInt(1)) }
-    val calls    = new Calls
-    val t        = torpor(calls)
-    val stored   = StoredRun.fromJson(state.storedJson).fold(error => fail(error), identity)
+  test("two resumes at the same time: one runs, one conflicts, and there is one backend call") {
+    val calls = new Calls
+    for {
+      parked   <- suspend()
+      durable   = server(calls).durable(parked.store)
+      outcomes <-
+        (durable.resume(parked.runId, parked.payloads(3)), durable.resume(parked.runId, parked.payloads(3))).parTupled
+    } yield {
+      val all = List(outcomes._1, outcomes._2)
+      assertEquals(all.count(_.isRight), 1)
+      // the one that lost found the run claimed, or came after the run was deleted
+      all.collect { case Left(error) => error } match {
+        case List(ResumeError.Store(_: StoreError.Conflict | _: StoreError.NotFound)) => ()
+        case other                                                                    => fail(s"expected one clean loss, got $other")
+      }
+      assertEquals(calls.resume.get, 1)
+    }
+  }
 
-    val program = for {
+  test("a resume that comes while a different resume runs conflicts, also when it loads the run later") {
+    val calls = new Calls
+    for {
+      parked  <- suspend()
+      started <- Deferred[IO, Unit]
+      gate    <- Deferred[IO, Unit]
+      // the first resume is held inside its resolver: it has claimed the run and has not finished
+      first   <- server(calls, started.complete(()) *> gate.get)
+                   .durable(parked.store)
+                   .resume(parked.runId, parked.payloads(3))
+                   .start
+      _       <- started.get
+      second  <- server(calls).durable(parked.store).resume(parked.runId, parked.payloads(9))
+      _       <- gate.complete(())
+      winner  <- first.joinWithNever
+    } yield {
+      second match {
+        case Left(ResumeError.Store(_: StoreError.Conflict)) => ()
+        case other                                           => fail(s"expected a conflict, got $other")
+      }
+      winner match {
+        case Right(RunOutcome.Finished(response)) =>
+          assertEquals(response.data.hcursor.downField("adoptionReport").get[Int]("adoptions").toOption, Some(3))
+        case other                                => fail(s"expected the first resume to finish, got $other")
+      }
+      assertEquals(calls.resume.get, 1, "only the resume that claimed the run made a backend call")
+    }
+  }
+
+  test("a run that was planned for a different schema is refused, and stays for the client to see") {
+    val calls = new Calls
+    for {
+      parked  <- suspend()
+      refused <- changedServer(calls).durable(parked.store).resume(parked.runId, parked.payloads(1))
+      again   <- server(calls).durable(parked.store).resume(parked.runId, parked.payloads(1))
+    } yield {
+      refused match {
+        case Left(ResumeError.SchemaDrift(_, expected, actual)) => assertNotEquals(expected, actual)
+        case other                                              => fail(s"expected a refusal, got $other")
+      }
+      assert(again.exists(_.isInstanceOf[RunOutcome.Finished]), s"the refusal did not keep the claim: $again")
+      assertEquals(calls.resume.get, 1)
+    }
+  }
+
+  test("a run id that the store does not have is not found") {
+    SnapshotStore.inMemory[IO].flatMap(server(new Calls).durable(_).resume(RunId("nope"), Map.empty)).map {
+      case Left(ResumeError.Store(_: StoreError.NotFound)) => ()
+      case other                                           => fail(s"expected not found, got $other")
+    }
+  }
+
+  test("the limits of the server apply to a durable run") {
+    for {
       store   <- SnapshotStore.inMemory[IO]
-      _       <- store.create(state.runId, stored)
-      durable <- Durable[IO](t, store)
-      outcome <- durable.resume(drifted, state.runId, payloads)
-    } yield outcome
+      outcome <- server(new Calls).withLimits(Planner.Limits(maxFields = 2)).durable(store).start(query)
+    } yield outcome match {
+      case Left(error) => assert(error.render.exists(_.contains("fields")), error.render.mkString("\n"))
+      case other       => fail(s"expected the limit to refuse the query, got $other")
+    }
+  }
 
-    program.unsafeRunSync() match {
-      case Left(ResumeError.SchemaDrift(_, expected, actual)) =>
-        assertNotEquals(expected, actual)
-        assertEquals(calls.resume.get, 0)
-      case other                                              => fail(s"expected a schema-drift refusal, got $other")
+  test("a query that does not suspend finishes, and stores nothing") {
+    for {
+      store   <- SnapshotStore.inMemory[IO]
+      outcome <- server(new Calls).durable(store).start("{ pets { name } }")
+    } yield outcome match {
+      case Right(RunOutcome.Finished(response)) =>
+        assertEquals(response.data.hcursor.downField("pets").downArray.get[String]("name").toOption, Some("Rex"))
+      case other                                => fail(s"expected a finished run, got $other")
     }
   }
 }

@@ -1,119 +1,146 @@
 package net.andimiller.torpor.source
 
 import cats.data.NonEmptyList
-import cats.effect.IO
-import cats.effect.Ref
-import io.circe.{Decoder, Encoder, Json}
-import net.andimiller.torpor.core.{Argument, FieldCoordinate, FieldError, HookError, Hooks, PathSegment}
+import cats.effect.{IO, Ref, Resource}
+import net.andimiller.torpor.core.{FieldCoordinate, HookError, Hooks}
 import net.andimiller.torpor.macros.schema
+import net.andimiller.torpor.source.{Source, Torpor, resolver}
 
 import scala.concurrent.duration.FiniteDuration
 
-final case class GuardedItem(id: String) derives Encoder.AsObject, Decoder
-final case class GuardedDetail(id: String, secret: String) derives Encoder.AsObject, Decoder
+object HooksFixture {
 
-/** One hook interface covers authorization, error mapping, call counts and slow-query logging. */
-final class HooksSuite extends munit.CatsEffectSuite {
+  val sdl = schema.definition("""
+    type Item { id: ID! }
+    type Detail { id: ID! secret: String! }
+    extend type Item { detail: Detail }
+    extend type Query { items: [Item!]! boom: String }
+    """)
 
-  private val sdl = schema"""type GuardedItem { id: ID! }
-    |type GuardedDetail { id: ID! secret: String! }
-    |extend type GuardedItem { detail: GuardedDetail }
-    |extend type Query { items: [GuardedItem!]! }"""
+  final case class Item(id: String)
+  final case class Detail(id: String, secret: String)
 
-  private def fixture(hooks: Hooks[IO]) =
-    Source[IO]("guarded", sdl)(
-      resolver.root[IO](sdl.Query.items) { _ =>
-        IO.pure(List(GuardedItem("a"), GuardedItem("b")))
-      },
-      resolver
-        .field[IO](sdl.GuardedItem.detail)
-        .key((item: GuardedItem) => item.id)
-        .batch { (_, keys: NonEmptyList[String]) =>
-          IO.pure(keys.toList.map(id => id -> GuardedDetail(s"$id-detail", "secret")).toMap)
-        }
-    )
-
-  test("authorize replaces a batch value with a FORBIDDEN error at that path") {
-    val hooks = new Hooks[IO] {
-      override def authorize(
-          coordinate: FieldCoordinate,
-          args: List[Argument],
-          values: Map[String, Json]
-      ) =
-        IO.pure(
-          values.map { case (key, value) =>
-            key -> (if (key == "\"b\"") Left(HookError("not allowed", FieldError.Forbidden)) else Right(value))
-          }
-        )
-    }
-
-    val source = fixture(hooks)
-    val torpor = Torpor[IO](source).withHooks(hooks)
-    val schema = torpor.schema.fold(errors => fail(errors.toChain.toList.map(_.render).mkString("; ")), identity)
-
-    torpor.query(schema, "{ items { id detail { id } } }") match {
-      case Left(error) => IO(fail(error.render.mkString("\n")))
-      case Right(io)   =>
-        io.map { response =>
-          val items = response.data.hcursor.downField("items")
-          assertEquals(items.downN(0).downField("detail").get[String]("id").toOption, Some("a-detail"))
-          assert(items.downN(1).downField("detail").focus.contains(Json.Null))
-
-          val errors = response.errors.toList
-          assertEquals(errors.size, 1)
-          assertEquals(errors.head.code, FieldError.Forbidden)
-          assertEquals(
-            errors.head.path,
-            List(PathSegment.Field("items"), PathSegment.Index(1), PathSegment.Field("detail"))
-          )
-        }
-    }
-  }
-
-  test("onError sees the throwable and can choose the client's message") {
-    val sdl    = schema"""extend type Query { boom: String }"""
-    val source = Source[IO]("boom", sdl)(
-      resolver.root[IO](sdl.Query.boom) { _ => IO.raiseError[String](new RuntimeException("db password is hunter2")) }
-    )
-    val torpor = Torpor[IO](source).withHooks(new Hooks[IO] {
-      override def onError(coordinate: FieldCoordinate, throwable: Throwable) =
-        IO.pure(HookError(s"${coordinate.render} failed: ${throwable.getMessage}", "CUSTOM"))
-    })
-    val schema = torpor.schema.fold(errors => fail(errors.toChain.toList.map(_.render).mkString("; ")), identity)
-
-    torpor.query(schema, "{ boom }") match {
-      case Left(error) => IO(fail(error.render.mkString("\n")))
-      case Right(io)   =>
-        io.map { response =>
-          assertEquals(response.errors.toList.map(_.code), List("CUSTOM"))
-          assertEquals(response.errors.toList.map(_.message), List("Query.boom failed: db password is hunter2"))
-        }
-    }
-  }
-
-  test("onNode and onQuery report every node and one query") {
-    for {
-      nodes <- Ref.of[IO, List[FieldCoordinate]](Nil)
-      query <- Ref.of[IO, Int](0)
-      hooks  = new Hooks[IO] {
-                 override def onNode(coordinate: FieldCoordinate, level: Int, elapsed: FiniteDuration) =
-                   nodes.update(_ :+ coordinate)
-                 override def onQuery(text: String, elapsed: FiniteDuration)                           = query.update(_ + 1)
-               }
-      torpor = Torpor[IO](fixture(hooks)).withHooks(hooks)
-      schema = torpor.schema.fold(errors => fail(errors.toChain.toList.map(_.render).mkString("; ")), identity)
-      _     <- torpor.query(schema, "{ items { detail { id } } }") match {
-                 case Left(error) => IO(fail(error.render.mkString("\n")))
-                 case Right(io)   => io
-               }
-      seen  <- nodes.get
-      count <- query.get
-    } yield {
-      assertEquals(count, 1)
-      assertEquals(
-        seen.sortBy(_.render),
-        List(FieldCoordinate("GuardedItem", "detail"), FieldCoordinate("Query", "items"))
+  val torpor: Torpor[IO] = Torpor[IO](
+    Source[IO]("items", sdl)(
+      (
+        resolver.root[IO](sdl.Query.items)(_ => IO.pure(List(Item("a"), Item("b")))),
+        resolver.root[IO](sdl.Query.boom)(_ => IO.raiseError[Option[String]](new RuntimeException("password hunter2"))),
+        resolver
+          .field[IO](sdl.Item.detail)
+          .key((item: Item) => item.id)
+          .batch((_, keys: NonEmptyList[String]) => IO.pure(keys.toList.map(id => id -> Detail(id, "secret")).toMap))
       )
+    )
+  )
+}
+
+/** The hooks observe each node and each query. The error mapper decides what a client reads. */
+final class HooksSuite extends munit.CatsEffectSuite {
+  import HooksFixture.*
+
+  test("the error mapper sees the throwable and chooses the message for the client") {
+    val mapped = torpor.withErrors { (coordinate, throwable) =>
+      IO.pure(HookError(s"${coordinate.render} failed: ${throwable.getMessage}", "CUSTOM"))
+    }
+    Run(mapped, "{ boom }").map { response =>
+      assertEquals(response.errors.toList.map(_.code), List("CUSTOM"))
+      assertEquals(response.errors.toList.map(_.message), List("Query.boom failed: password hunter2"))
+    }
+  }
+
+  test("without an error mapper, the message of a failure is hidden") {
+    Run(torpor, "{ boom }").map { response =>
+      assertEquals(response.errors.toList.map(_.message), List("internal error"))
+    }
+  }
+
+  test("onNode reports each node one time, and onQuery reports the query one time") {
+    for {
+      nodes   <- Ref.of[IO, List[(FieldCoordinate, Int)]](Nil)
+      queries <- Ref.of[IO, List[String]](Nil)
+      hooks    = new Hooks[IO] {
+                   override def onNode(coordinate: FieldCoordinate, level: Int, elapsed: FiniteDuration) =
+                     nodes.update(_ :+ (coordinate -> level))
+                   override def onQuery(text: String, elapsed: FiniteDuration)                           = queries.update(_ :+ text)
+                 }
+      _       <- Run(torpor.withHooks(hooks), "{ items { detail { id } } }")
+      seen    <- nodes.get
+      asked   <- queries.get
+    } yield {
+      assertEquals(asked, List("{ items { detail { id } } }"))
+      assertEquals(
+        seen.sortBy(_._2),
+        List(FieldCoordinate("Query", "items") -> 1, FieldCoordinate("Item", "detail") -> 2)
+      )
+    }
+  }
+
+  test("a span is open while its node runs, and is closed after it") {
+    for {
+      events <- Ref.of[IO, List[String]](Nil)
+      hooks   = new Hooks[IO] {
+                  override def nodeSpan(coordinate: FieldCoordinate, level: Int)                        =
+                    Resource.make(events.update(_ :+ s"open ${coordinate.render}"))(_ =>
+                      events.update(_ :+ s"close ${coordinate.render}")
+                    )
+                  override def onNode(coordinate: FieldCoordinate, level: Int, elapsed: FiniteDuration) =
+                    events.update(_ :+ s"ran ${coordinate.render}")
+                }
+      _      <- Run(torpor.withHooks(hooks), "{ items { id } }")
+      seen   <- events.get
+    } yield assertEquals(seen, List("open Query.items", "ran Query.items", "close Query.items"))
+  }
+
+  test("a node that fails is reported also, and its span is closed") {
+    for {
+      events <- Ref.of[IO, List[String]](Nil)
+      hooks   = new Hooks[IO] {
+                  override def nodeSpan(coordinate: FieldCoordinate, level: Int)                        =
+                    Resource.make(IO.unit)(_ => events.update(_ :+ s"close ${coordinate.render}"))
+                  override def onNode(coordinate: FieldCoordinate, level: Int, elapsed: FiniteDuration) =
+                    events.update(_ :+ s"ran ${coordinate.render}")
+                }
+      _      <- Run(torpor.withHooks(hooks), "{ boom }")
+      seen   <- events.get
+    } yield assertEquals(seen, List("ran Query.boom", "close Query.boom"))
+  }
+
+  test("two sets of hooks compose: each one sees each event") {
+    def counting(count: Ref[IO, Int]) = new Hooks[IO] {
+      override def onNode(coordinate: FieldCoordinate, level: Int, elapsed: FiniteDuration) = count.update(_ + 1)
+      override def onQuery(text: String, elapsed: FiniteDuration)                           = count.update(_ + 10)
+    }
+    for {
+      first  <- Ref.of[IO, Int](0)
+      second <- Ref.of[IO, Int](0)
+      _      <- Run(torpor.withHooks(counting(first).compose(counting(second))), "{ items { detail { id } } }")
+      a      <- first.get
+      b      <- second.get
+    } yield {
+      assertEquals(a, 12)
+      assertEquals(b, 12)
+    }
+  }
+
+  test("an introspection query is reported as a query, and runs no node") {
+    for {
+      nodes    <- Ref.of[IO, Int](0)
+      queries  <- Ref.of[IO, Int](0)
+      hooks     = new Hooks[IO] {
+                    override def onNode(coordinate: FieldCoordinate, level: Int, elapsed: FiniteDuration) =
+                      nodes.update(_ + 1)
+                    override def onQuery(text: String, elapsed: FiniteDuration)                           = queries.update(_ + 1)
+                  }
+      response <- Run(torpor.withHooks(hooks), "{ __schema { queryType { name } } }")
+      ran      <- nodes.get
+      asked    <- queries.get
+    } yield {
+      assertEquals(
+        response.data.hcursor.downField("__schema").downField("queryType").get[String]("name").toOption,
+        Some("Query")
+      )
+      assertEquals(ran, 0)
+      assertEquals(asked, 1)
     }
   }
 }

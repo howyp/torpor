@@ -2,118 +2,120 @@ package net.andimiller.torpor.source
 
 import cats.data.NonEmptyList
 import cats.effect.IO
-import io.circe.{Decoder, Encoder, Json}
+import io.circe.Json
 import net.andimiller.torpor.core.{FieldError, PathSegment}
-import net.andimiller.torpor.schema.Schema
 import net.andimiller.torpor.macros.schema
+import net.andimiller.torpor.source.{Source, Torpor, resolver}
 
-final case class BubblingParent(id: String) derives Encoder.AsObject, Decoder
-final case class BubblingChild(id: String) derives Encoder.AsObject, Decoder
+object NullBubblingFixture {
 
-/** A null in a non-null position nulls the nearest nullable ancestor and keeps the error at the original path. */
+  final case class Parent(id: String)
+  final case class Child(id: String)
+
+  val parents = List(Parent("p1"), Parent("p2"), Parent("p3"))
+
+  /** `p2` has no child. */
+  def children(keys: NonEmptyList[String]): IO[Map[String, Child]] =
+    IO.pure(keys.toList.filterNot(_ == "p2").map(id => id -> Child(s"$id-child")).toMap)
+
+  val nullableChildSdl                                             = schema.definition("""
+    type Child { id: ID! }
+    type Parent { id: ID! }
+    extend type Parent { child: Child }
+    extend type Query { parents: [Parent]! }
+    """)
+
+  val nullableChild: Torpor[IO] = Torpor[IO](
+    Source[IO]("bubbling", nullableChildSdl)(
+      (
+        resolver.root[IO](nullableChildSdl.Query.parents)(_ => IO.pure(parents)),
+        resolver
+          .field[IO](nullableChildSdl.Parent.child)
+          .key((parent: Parent) => parent.id)
+          .batch((_, keys: NonEmptyList[String]) => children(keys))
+      )
+    )
+  )
+
+  val nullableParentSdl = schema.definition("""
+    type Child { id: ID! }
+    type Parent { id: ID! }
+    extend type Parent { child: Child! }
+    extend type Query { parents: [Parent]! }
+    """)
+
+  val nullableParent: Torpor[IO] = Torpor[IO](
+    Source[IO]("bubbling", nullableParentSdl)(
+      (
+        resolver.root[IO](nullableParentSdl.Query.parents)(_ => IO.pure(parents)),
+        resolver
+          .field[IO](nullableParentSdl.Parent.child)
+          .key((parent: Parent) => parent.id)
+          .batch((_, keys: NonEmptyList[String]) => children(keys))
+      )
+    )
+  )
+
+  val nonNullSdl = schema.definition("""
+    type Child { id: ID! }
+    type Parent { id: ID! }
+    extend type Parent { child: Child! }
+    extend type Query { parents: [Parent!]! }
+    """)
+
+  val nonNull: Torpor[IO] = Torpor[IO](
+    Source[IO]("bubbling", nonNullSdl)(
+      (
+        resolver.root[IO](nonNullSdl.Query.parents)(_ => IO.pure(parents)),
+        resolver
+          .field[IO](nonNullSdl.Parent.child)
+          .key((parent: Parent) => parent.id)
+          .batch((_, keys: NonEmptyList[String]) => children(keys))
+      )
+    )
+  )
+}
+
+/** A null in a non-null position makes the nearest nullable ancestor null. The error keeps the path of the cause. */
 final class NullBubblingSuite extends munit.CatsEffectSuite {
+  import NullBubblingFixture.*
 
-  private def run(torpor: Torpor[IO], schema: Schema)(query: String) =
-    torpor.query(schema, query) match {
-      case Left(error) => IO(fail(error.render.mkString("\n")))
-      case Right(io)   => io
-    }
+  private val childOfSecond = List(PathSegment.Field("parents"), PathSegment.Index(1), PathSegment.Field("child"))
 
-  private val nullableSdl = schema"""type BubblingChild { id: ID! }
-    |type BubblingParent { id: ID! }
-    |extend type BubblingParent { child: BubblingChild }
-    |extend type Query { parents: [BubblingParent]! }"""
-
-  private val nullableChild = Source[IO]("bubbling", nullableSdl)(
-    resolver.root[IO](nullableSdl.Query.parents) { _ =>
-      IO.pure(List(BubblingParent("p1"), BubblingParent("p2"), BubblingParent("p3")))
-    },
-    resolver
-      .field[IO](nullableSdl.BubblingParent.child)
-      .key((parent: BubblingParent) => parent.id)
-      .batch { (_, keys: NonEmptyList[String]) =>
-        IO.pure(keys.toList.filterNot(_ == "p2").map(id => id -> BubblingChild(s"$id-child")).toMap)
-      }
-  )
-
-  private val nullableParentSdl = schema"""type BubblingChild { id: ID! }
-    |type BubblingParent { id: ID! }
-    |extend type BubblingParent { child: BubblingChild! }
-    |extend type Query { parents: [BubblingParent]! }"""
-
-  private val nullableParentChild = Source[IO]("bubbling", nullableParentSdl)(
-    resolver.root[IO](nullableParentSdl.Query.parents) { _ =>
-      IO.pure(List(BubblingParent("p1"), BubblingParent("p2"), BubblingParent("p3")))
-    },
-    resolver
-      .field[IO](nullableParentSdl.BubblingParent.child)
-      .key((parent: BubblingParent) => parent.id)
-      .batch { (_, keys: NonEmptyList[String]) =>
-        IO.pure(keys.toList.filterNot(_ == "p2").map(id => id -> BubblingChild(s"$id-child")).toMap)
-      }
-  )
-
-  private val nonNullSdl = schema"""type BubblingChild { id: ID! }
-    |type BubblingParent { id: ID! }
-    |extend type BubblingParent { child: BubblingChild! }
-    |extend type Query { parents: [BubblingParent!]! }"""
-
-  private val nonNullChild = Source[IO]("bubbling", nonNullSdl)(
-    resolver.root[IO](nonNullSdl.Query.parents) { _ =>
-      IO.pure(List(BubblingParent("p1"), BubblingParent("p2"), BubblingParent("p3")))
-    },
-    resolver
-      .field[IO](nonNullSdl.BubblingParent.child)
-      .key((parent: BubblingParent) => parent.id)
-      .batch { (_, keys: NonEmptyList[String]) =>
-        IO.pure(keys.toList.filterNot(_ == "p2").map(id => id -> BubblingChild(s"$id-child")).toMap)
-      }
-  )
-
-  test("a non-null child that is null nulls that parent and keeps the error path") {
-    val torpor = Torpor[IO](nullableParentChild)
-    val schema = torpor.schema.fold(errors => fail(errors.toChain.toList.map(_.render).mkString("; ")), identity)
-    run(torpor, schema)("{ parents { id child { id } } }").map { response =>
+  test("a non-null child that is null makes its nullable parent null, and the error keeps its path") {
+    Run(nullableParent, "{ parents { id child { id } } }").map { response =>
       val parents = response.data.hcursor.downField("parents")
       assertEquals(parents.downN(0).downField("child").get[String]("id").toOption, Some("p1-child"))
-      assert(parents.downN(1).focus.contains(Json.Null), "the parent with the bad child is nulled")
+      assert(parents.downN(1).focus.contains(Json.Null), "the parent with no child is null")
       assertEquals(parents.downN(2).downField("child").get[String]("id").toOption, Some("p3-child"))
 
       val errors = response.errors.toList
-      assertEquals(errors.size, 1, "the missing key is not reported twice as a null-in-non-null")
-      assertEquals(errors.head.code, FieldError.MissingKey)
-      assertEquals(
-        errors.head.path,
-        List(PathSegment.Field("parents"), PathSegment.Index(1), PathSegment.Field("child"))
-      )
+      assertEquals(errors.map(_.code), List(FieldError.MissingKey), "there is no second error for the null")
+      assertEquals(errors.head.path, childOfSecond)
     }
   }
 
-  test("a nullable child that is null stays null without an extra error") {
-    val torpor = Torpor[IO](nullableChild)
-    val schema = torpor.schema.fold(errors => fail(errors.toChain.toList.map(_.render).mkString("; ")), identity)
-    run(torpor, schema)("{ parents { id child { id } } }").map { response =>
-      assert(response.data.hcursor.downField("parents").downN(1).downField("child").focus.contains(Json.Null))
+  test("a nullable child that is null stays null, with no added error") {
+    Run(nullableChild, "{ parents { id child { id } } }").map { response =>
+      val second = response.data.hcursor.downField("parents").downN(1)
+      assertEquals(second.get[String]("id").toOption, Some("p2"))
+      assert(second.downField("child").focus.contains(Json.Null))
       assertEquals(response.errors.toList.map(_.code), List(FieldError.MissingKey))
     }
   }
 
-  test("bubbling past the root makes data null") {
-    val noChildren = Source[IO]("bubbling", nonNullSdl)(
-      resolver.root[IO](nonNullSdl.Query.parents) { _ =>
-        IO.pure(List(BubblingParent("p1")))
-      },
-      resolver
-        .field[IO](nonNullSdl.BubblingParent.child)
-        .key((parent: BubblingParent) => parent.id)
-        .batch((_, _: NonEmptyList[String]) => IO.pure(Map.empty[String, BubblingChild]))
-    )
-    val torpor     = Torpor[IO](noChildren)
-    val schema     = torpor.schema.fold(errors => fail(errors.toChain.toList.map(_.render).mkString("; ")), identity)
-
-    run(torpor, schema)("{ parents { child { id } } }").map { response =>
-      assert(response.data.isNull, "a non-null root field bubbled to the whole response")
+  test("a null that no ancestor can hold makes data null") {
+    Run(nonNull, "{ parents { child { id } } }").map { response =>
+      assert(response.data.isNull)
       assertEquals(response.errors.toList.map(_.code), List(FieldError.MissingKey))
+      assertEquals(response.errors.toList.head.path, childOfSecond)
+    }
+  }
+
+  test("a non-null field of a value is not selected, so its parent is not null") {
+    Run(nonNull, "{ parents { id } }").map { response =>
+      assertEquals(response.errors.toList, Nil)
+      assertEquals(response.data.hcursor.downField("parents").values.map(_.size), Some(3))
     }
   }
 }
