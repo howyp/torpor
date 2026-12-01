@@ -77,9 +77,10 @@ object Schema {
     val (defined, definitionErrors)   = mergeDefinitions(parsed)
     val (extended, extensionErrors)   = applyExtensions(defined, parsed, synthesizableRoots)
     val (roots, rootResolutionErrors) = resolveRoots(extended, explicitRoots.byOp)
+    val (served, servedErrors)        = interfaceResolvers(extended)
 
     val errors = NonEmptyChain.fromSeq(
-      parseErrors ++ rootErrors ++ definitionErrors ++ extensionErrors ++ rootResolutionErrors ++
+      parseErrors ++ rootErrors ++ definitionErrors ++ extensionErrors ++ rootResolutionErrors ++ servedErrors ++
         typeSystemErrors(extended, roots)
     )
 
@@ -92,7 +93,7 @@ object Schema {
           case Right(sangria) =>
             Right(
               Schema(
-                extended,
+                served,
                 query = roots.get(RootOperation.Query),
                 mutation = roots.get(RootOperation.Mutation),
                 subscription = roots.get(RootOperation.Subscription)
@@ -103,6 +104,54 @@ object Schema {
   }
 
   private val builtinScalars = Set("Int", "Float", "String", "Boolean", "ID")
+
+  /** Marks each field that the resolver of an interface serves, with `servedBy`. A type declares every field of its
+    * interfaces, as the specification requires, so a field that `extend interface` adds is added to each implementer
+    * too. When the implementer adds it with `extend type`, in the source that adds it to the interface, with the same
+    * type and arguments, one resolver serves both: the source gives it for the interface only.
+    *
+    * An interface that implements another can be served by it in turn, so a field is served by the interface at the top
+    * of that chain. A field that two unrelated interfaces each add has two resolvers to choose from, which is an error.
+    */
+  private def interfaceResolvers(types: Map[String, TypeDef]): (Map[String, TypeDef], Vector[SchemaError]) = {
+    val errors = Vector.newBuilder[SchemaError]
+
+    def serves(interface: FieldDef, field: FieldDef): Boolean =
+      interface.fromExtension && interface.origin.source == field.origin.source && interface.tpe == field.tpe &&
+        interface.args == field.args
+
+    /** The interface whose resolver serves `field` of `tpe`, following interfaces that are served in turn. */
+    def server(tpe: TypeDef, field: FieldDef, seen: Set[String]): List[String] =
+      tpe.interfaces
+        .filterNot(seen)
+        .flatMap { name =>
+          types.get(name).toList.flatMap { interface =>
+            interface.fields.find(_.name == field.name).filter(serves(_, field)).toList.flatMap { declared =>
+              server(interface, declared, seen + tpe.name) match {
+                case Nil   => List(name)
+                case above => above
+              }
+            }
+          }
+        }
+        .distinct
+
+    val served = types.map { case (name, tpe) =>
+      name -> tpe.copy(fields = tpe.fields.map { field =>
+        if (!field.fromExtension) field
+        else
+          server(tpe, field, Set.empty) match {
+            case Nil        => field
+            case List(only) => field.copy(servedBy = Some(only))
+            case interfaces =>
+              errors += SchemaError.AmbiguousInterfaceResolver(name, field.name, interfaces.sorted, field.origin)
+              field
+          }
+      })
+    }
+
+    (served, errors.result())
+  }
 
   /** Four rules of the specification that Sangria does not apply to SDL. The first two are checked here for one more
     * reason: Sangria copies a missing interface field to the type, and the copy has no source that owns it.

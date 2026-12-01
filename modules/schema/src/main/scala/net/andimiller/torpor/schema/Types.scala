@@ -36,6 +36,11 @@ final case class FieldDef(
       * its own node. Fields declared in the type definition are returned by whatever produced the value.
       */
     fromExtension: Boolean = false,
+    /** The interface whose resolver serves this field. A type declares each field of its interfaces, as the
+      * specification requires. When the type adds a field with `extend type`, and an interface it implements adds the
+      * same field, with the same type and arguments, from the same source, the interface's resolver serves both.
+      */
+    servedBy: Option[String] = None,
     deprecationReason: Option[String] = None,
     /** The SDL default of an input-object field; unused for output fields. */
     defaultValue: Option[Value] = None

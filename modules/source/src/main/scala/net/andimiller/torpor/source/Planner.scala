@@ -121,7 +121,7 @@ object Planner {
           error(PlanErrorKind.MissingRoot, s"the schema has no ${operation.kind.label} root type", operation.origin)
           ("", SelectionSet.empty)
         case Some(root) =>
-          val fields = expand(root, operation.selections, Nil)
+          val fields = coalesce(expand(root, operation.selections, Nil))
           (root.name, planSelectionSet(root, fields, level = 1, parentNode = None, atRoot = true))
       }
 
@@ -203,10 +203,14 @@ object Planner {
               val asDeclared                                        = !definition.fromExtension &&
                 served.forall { case (_, own) => !own.fromExtension && own.tpe == definition.tpe }
 
-              // each definition the field is planned with, the type it is defined on, and the types it applies to
+              // each definition the field is planned with, the type whose resolver serves it, and the types it
+              // applies to
               val plannedAs: List[(FieldDef, String, List[String])] =
-                if (implementers.isEmpty || asDeclared) List((definition, parent.name, inherited))
-                else served.map { case (implementer, own) => (own, implementer.name, List(implementer.name)) }
+                if (implementers.isEmpty || asDeclared) List((definition, servedOn(definition, parent.name), inherited))
+                else
+                  served.map { case (implementer, own) =>
+                    (own, servedOn(own, implementer.name), List(implementer.name))
+                  }
 
               plannedAs.foreach { case (served, condition, applies) =>
                 collected += RawField(
@@ -250,6 +254,34 @@ object Planner {
       }
 
       merge(collected.result())
+    }
+
+    /** The type whose resolver serves a field of `typeName`: the interface named by `servedBy`, for a field that the
+      * type and its interface both add, which one resolver serves. Every other field is served, or read, on the type.
+      */
+    private def servedOn(definition: FieldDef, typeName: String): String =
+      if (definition.fromExtension) definition.servedBy.getOrElse(typeName) else typeName
+
+    /** One field for the implementers that one interface resolver serves alike. Planning an interface's field gives one
+      * field for each implementer, which `merge` keeps apart so that a fragment on one implementer only adds to that
+      * one. Once a selection set is expanded and merged, the implementers whose field is the same selection of the same
+      * interface's resolver are one node, with one batch for all of their parents. It runs on a whole selection set
+      * only, and never inside a fragment, since `merge` narrows a field to the types that two selections share.
+      */
+    private def coalesce(fields: List[RawField]): List[RawField] = {
+      def servedNode(field: RawField): Boolean =
+        field.definition.fromExtension && field.definition.servedBy.contains(field.condition) &&
+          field.applies.nonEmpty
+      def shape(field: RawField)               =
+        (field.responseKey, field.name, field.condition, arguments(field), field.selections)
+      fields.foldLeft(List.empty[RawField]) { (acc, field) =>
+        if (!servedNode(field)) acc :+ field
+        else
+          acc.indexWhere(other => servedNode(other) && shape(other) == shape(field)) match {
+            case -1 => acc :+ field
+            case at => acc.updated(at, acc(at).copy(applies = (acc(at).applies ++ field.applies).distinct))
+          }
+      }
     }
 
     /** The type a fragment's selections apply to, and the concrete types they are restricted to.
@@ -401,7 +433,7 @@ object Planner {
                 )
                 None
               case Some(child) =>
-                val expanded = expand(child, raw.selections, Nil)
+                val expanded = coalesce(expand(child, raw.selections, Nil))
                 if (!atRoot && !definition.fromExtension) {
                   val inner = planSelectionSet(child, expanded, level, parentNode, atRoot = false)
                   Some(InlineField(raw.responseKey, raw.name, inner, definition.tpe, raw.applies))

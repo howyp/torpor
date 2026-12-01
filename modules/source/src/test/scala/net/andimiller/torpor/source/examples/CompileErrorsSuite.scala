@@ -172,6 +172,16 @@ final class CompileErrorsSuite extends munit.FunSuite {
     )
   }
 
+  test(
+    "a resolver for a field that the resolver of an interface serves does not compile, and says which one serves it"
+  ) {
+    check(
+      "a second resolver for a field that an interface's resolver serves",
+      typeCheckErrors("Torpor[IO](Bad.servedTwice)"),
+      "source 'labels' resolves Tagged.label, which the resolver of Labelled.label serves"
+    )
+  }
+
   test("two mistakes give two messages, in one compile error") {
     checkAll(
       "a class that does not fit, and a result that does not fit",

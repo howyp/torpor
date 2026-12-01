@@ -97,4 +97,25 @@ object Bad {
     resolver.root[IO](boxes.Query.texts)(_ => IO.pure(Wrapper("a"))),
     resolver.root[IO](boxes.Query.any)(_ => IO.pure(Option.empty[Wrapper[Int]]))
   )
+
+  // an interface's resolver serves `Tagged.label`, and the source gives `Tagged.label` a resolver too
+  val labels      = schema.definition("""
+    interface Labelled { id: ID! }
+    extend interface Labelled { label: String! }
+    type Tagged implements Labelled { id: ID! }
+    extend type Tagged { label: String! }
+    extend type Query { tagged: [Tagged!]! }
+    """)
+  final case class Tagged(id: String)
+  val servedTwice = Source[IO]("labels", labels)(
+    resolver.root[IO](labels.Query.tagged)(_ => IO.pure(List(Tagged("t1")))),
+    resolver
+      .field[IO](labels.Labelled.label)
+      .key((tagged: Tagged) => tagged.id)
+      .batch((_, ids: NonEmptyList[String]) => IO.pure(ids.toList.map(_ -> "label").toMap)),
+    resolver
+      .field[IO](labels.Tagged.label)
+      .key((tagged: Tagged) => tagged.id)
+      .batch((_, ids: NonEmptyList[String]) => IO.pure(ids.toList.map(_ -> "own").toMap))
+  )
 }

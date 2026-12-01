@@ -77,6 +77,53 @@ object UnionsFixture {
     )
   )
 
+  sealed trait Animal
+  final case class Cat(name: String)                  extends Animal
+  final case class Dog(name: String)                  extends Animal
+  final case class Fish(name: String, keeper: String) extends Animal
+
+  // `keeper` is added to the interface and to Cat and Dog, so one resolver serves them. Fish holds it as a value.
+  val animalsSdl = schema.definition("""
+    interface Animal { name: String! }
+    extend interface Animal { keeper(prefix: String): String! }
+    type Cat implements Animal { name: String! }
+    type Dog implements Animal { name: String! }
+    type Fish implements Animal { name: String! keeper(prefix: String): String! }
+    extend type Cat { keeper(prefix: String): String! }
+    extend type Dog { keeper(prefix: String): String! }
+    extend type Query { animals: [Animal!]! cat: Cat! }
+    """)
+
+  /** The keys of each call to the interface's resolver. */
+  final class Calls {
+    private val seen               = new java.util.concurrent.ConcurrentLinkedQueue[List[String]]()
+    def record(keys: List[String]) = IO(seen.add(keys)).void
+    def all: List[List[String]]    = seen.toArray.toList.map(_.asInstanceOf[List[String]])
+  }
+
+  def animals(calls: Calls): Torpor[IO] = Torpor[IO](
+    Source[IO]("animals", animalsSdl)(
+      (
+        resolver.root[IO](animalsSdl.Query.animals)(_ =>
+          IO.pure(List[Animal](Cat("tom"), Dog("rex"), Fish("nemo", "marlin")))
+        ),
+        resolver.root[IO](animalsSdl.Query.cat)(_ => IO.pure(Cat("felix"))),
+        resolver
+          .field[IO](animalsSdl.Animal.keeper)
+          .key {
+            case Cat(name)     => name
+            case Dog(name)     => name
+            case Fish(name, _) => name
+          }
+          .batch { (args, keys: NonEmptyList[String]) =>
+            calls
+              .record(keys.toList)
+              .as(keys.toList.map(key => key -> s"${args.prefix.getOrElse("")}keeper of $key").toMap)
+          }
+      )
+    )
+  )
+
   // what every item has, in one value that each class exports: the fields of `Item` are members, not case fields. A
   // case class is a `Product`, so the export names its fields rather than taking all of its members.
   final case class Common(id: String, title: String)
@@ -138,6 +185,44 @@ final class UnionsSuite extends munit.CatsEffectSuite {
     Run(extended, "{ expression { ... on And { count } } }").map { response =>
       assertEquals(response.data.hcursor.downField("expression").get[Int]("count").toOption, Some(2))
       assertEquals(response.errors.toList, Nil)
+    }
+  }
+
+  test("a field that an interface adds is one batch for every implementer that its resolver serves") {
+    val calls = new Calls
+    Run(animals(calls), "{ animals { name keeper } }").map { response =>
+      assertEquals(response.errors.toList, Nil)
+      val keepers = response.data.hcursor.downField("animals").values.map(_.toList).getOrElse(Nil)
+      assertEquals(
+        keepers.flatMap(_.hcursor.get[String]("keeper").toOption),
+        List("keeper of tom", "keeper of rex", "marlin")
+      )
+      assertEquals(calls.all.map(_.sorted), List(List("rex", "tom")))
+    }
+  }
+
+  test("the interface's resolver serves the field on an implementer, with its arguments") {
+    val calls = new Calls
+    Run(animals(calls), """{ cat { keeper(prefix: "the ") } animals { ... on Dog { keeper } } }""").map { response =>
+      assertEquals(response.errors.toList, Nil)
+      assertEquals(response.data.hcursor.downField("cat").get[String]("keeper").toOption, Some("the keeper of felix"))
+      assertEquals(
+        response.data.hcursor.downField("animals").downN(1).get[String]("keeper").toOption,
+        Some("keeper of rex")
+      )
+    }
+  }
+
+  test("a fragment on one implementer adds to that implementer only") {
+    val calls = new Calls
+    Run(animals(calls), "{ animals { keeper ... on Cat { again: keeper } } }").map { response =>
+      assertEquals(response.errors.toList, Nil)
+      val animals = response.data.hcursor.downField("animals").values.map(_.toList).getOrElse(Nil)
+      assertEquals(
+        animals.map(_.hcursor.get[String]("keeper").toOption),
+        List(Some("keeper of tom"), Some("keeper of rex"), Some("marlin"))
+      )
+      assertEquals(animals.map(_.hcursor.get[String]("again").toOption), List(Some("keeper of tom"), None, None))
     }
   }
 

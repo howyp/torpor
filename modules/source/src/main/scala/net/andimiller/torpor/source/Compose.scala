@@ -189,27 +189,37 @@ object ComposeMacro {
 
     // ---- 3. coverage, on the merged schema ----
 
-    val roots     = List(schema.query, schema.mutation, schema.subscription).flatten.toSet
-    val required  = schema.types.values.toList.flatMap { tpe =>
-      tpe.fields.filter(f => f.fromExtension || roots(tpe.name)).map(f => (f.origin.source, tpe.name, f.name))
+    val roots                                                   = List(schema.query, schema.mutation, schema.subscription).flatten.toSet
+    // a field that an interface's resolver serves needs no resolver of its own: the interface's is required instead
+    val required                                                = schema.types.values.toList.flatMap { tpe =>
+      tpe.fields
+        .filter(f => (f.fromExtension && f.servedBy.isEmpty) || roots(tpe.name))
+        .map(f => (f.origin.source, tpe.name, f.name))
     }.toSet
-    val served    = produced.map(p => (p.source, p.parent, p.field))
+    def servedBy(parent: String, field: String): Option[String] =
+      schema.types.get(parent).flatMap(_.fields.find(_.name == field)).flatMap(_.servedBy)
+    val served                                                  = produced.map(p => (p.source, p.parent, p.field))
     // a resolver in a source that does not declare its field is one mistake, so it is one message
-    val misplaced = for {
+    val misplaced                                               = for {
       (owner, parent, field)     <- (required -- served).toList.sorted
       (other, `parent`, `field`) <- (served.toSet -- required).toList.sorted
     } yield (owner, other, parent, field)
     misplaced.foreach { case (owner, other, parent, field) =>
       errors += s"source '$other' resolves $parent.$field, but source '$owner' declares that field; the resolver must be in the source that declares the field"
     }
-    val reported  = misplaced.flatMap { case (owner, other, parent, field) =>
+    val reported                                                = misplaced.flatMap { case (owner, other, parent, field) =>
       List((owner, parent, field), (other, parent, field))
     }.toSet
     (required -- served -- reported).toList.sorted.foreach { case (source, parent, field) =>
       errors += s"source '$source' has no resolver for $parent.$field"
     }
     (served.toSet -- required -- reported).toList.sorted.foreach { case (source, parent, field) =>
-      errors += s"source '$source' resolves $parent.$field, which its SDL does not require"
+      servedBy(parent, field) match {
+        case Some(interface) =>
+          errors += s"source '$source' resolves $parent.$field, which the resolver of $interface.$field serves; remove this resolver, or declare the field in another source to give $parent its own"
+        case None            =>
+          errors += s"source '$source' resolves $parent.$field, which its SDL does not require"
+      }
     }
     served.groupBy(identity).collect { case (key, many) if many.size > 1 => key }.foreach {
       case (source, parent, field) =>

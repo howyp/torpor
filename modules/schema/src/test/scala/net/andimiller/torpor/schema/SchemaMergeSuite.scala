@@ -229,6 +229,86 @@ class SchemaMergeSuite extends munit.FunSuite {
     assert(merged.isRight, merged.left.map(_.toChain.toList.map(_.render)))
   }
 
+  // ---- a field that an interface adds, and each implementer declares, is served by the interface's resolver ----
+
+  private def servedBy(schema: Schema, tpe: String, field: String): Option[String] =
+    schema.types(tpe).fields.find(_.name == field).flatMap(_.servedBy)
+
+  test("a field that a type and its interface both add, in one source, is served by the interface's resolver") {
+    val merged = mergeOrFail(
+      SdlFragment(
+        "a",
+        """interface Node { id: ID! }
+          |extend interface Node { owner: String }
+          |type Pet implements Node { id: ID! }
+          |extend type Pet { owner: String }
+          |type Query { pet: Pet }""".stripMargin
+      )
+    )
+    assertEquals(servedBy(merged, "Pet", "owner"), Some("Node"))
+    assertEquals(servedBy(merged, "Node", "owner"), None)
+  }
+
+  test("a type that adds the field in another source has its own resolver") {
+    val merged = mergeOrFail(
+      SdlFragment(
+        "a",
+        """interface Node { id: ID! }
+          |extend interface Node { owner: String }
+          |type Pet implements Node { id: ID! }
+          |type Query { pet: Pet }""".stripMargin
+      ),
+      SdlFragment("b", "extend type Pet { owner: String }")
+    )
+    assertEquals(servedBy(merged, "Pet", "owner"), None)
+  }
+
+  test("a field that the type declares in its definition is read from the value") {
+    val merged = mergeOrFail(
+      SdlFragment(
+        "a",
+        """interface Node { id: ID! }
+          |extend interface Node { owner: String }
+          |type Pet implements Node { id: ID! owner: String }
+          |type Query { pet: Pet }""".stripMargin
+      )
+    )
+    assertEquals(servedBy(merged, "Pet", "owner"), None)
+  }
+
+  test("an interface that its own interface serves passes the field up to that one") {
+    val merged = mergeOrFail(
+      SdlFragment(
+        "a",
+        """interface Node { id: ID! }
+          |interface Named implements Node { id: ID! name: String }
+          |extend interface Node { owner: String }
+          |extend interface Named { owner: String }
+          |type Pet implements Named & Node { id: ID! name: String }
+          |extend type Pet { owner: String }
+          |type Query { pet: Pet }""".stripMargin
+      )
+    )
+    assertEquals(servedBy(merged, "Named", "owner"), Some("Node"))
+    assertEquals(servedBy(merged, "Pet", "owner"), Some("Node"))
+  }
+
+  test("a field that two unrelated interfaces each add has no single resolver") {
+    val errors = errorsOf(
+      """interface Node { id: ID! }
+        |interface Owned { id: ID! }
+        |extend interface Node { owner: String }
+        |extend interface Owned { owner: String }
+        |type Pet implements Node & Owned { id: ID! }
+        |extend type Pet { owner: String }
+        |type Query { pet: Pet }""".stripMargin
+    )
+    assertEquals(
+      errors.collect { case e: SchemaError.AmbiguousInterfaceResolver => (e.tpe, e.field, e.interfaces) },
+      List(("Pet", "owner", List("Node", "Owned")))
+    )
+  }
+
   test("an object must declare each interface that its interface implements") {
     val errors = errorsOf(
       """interface Node { id: ID! }

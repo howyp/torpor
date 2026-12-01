@@ -24,6 +24,9 @@ Torpor checks everything that depends only on your SDL and your resolvers when y
 | A field declared two times is an error with both positions | yes |
 | Each merge error has `source:line:column`. One run reports all errors. | yes |
 | The type-system rules of the specification | yes: Sangria applies them, and Torpor adds the four that Sangria does not have |
+| A field that `extend interface` adds, and that each implementer adds with `extend type` in the same source, with the same type and arguments: one resolver, on the interface, serves it for every implementer | yes |
+| A resolver for such a field on an implementer as well | no: a compile error that names the interface's resolver. To give the implementer its own, declare the field in another source. |
+| A field that two unrelated interfaces each add, served by one resolver | no: a schema error that names both interfaces |
 | `@deprecated` and `@specifiedBy` in SDL | yes |
 | Other directives in SDL, and directive definitions | no: a schema error with the position |
 | Descriptions | yes: in introspection and in the golden file |
@@ -111,7 +114,7 @@ Torpor removes one violation that Sangria gives incorrectly: an inline fragment 
 - A field that a source adds with `extend type` is a node. A field in the definition of a type is read from the value that the parent node returned. A root field is always a node.
 - A plan has literal values only. Sangria substitutes the variables, fills the defaults and coerces the values before the plan is made.
 - Fragments are expanded and merged by response key before a selection set is used. So the batches do not depend on the text of the query.
-- A field that is selected on an interface has one node for each type that resolves it.
+- A field that is selected on an interface has one node for each type that resolves it. The types whose field the interface's resolver serves are one node, which runs that resolver with one batch for all of their values.
 - Mutation root fields are independent nodes. They run at the same time, not one after the other as the specification says.
 - Two aliases of the same field are two nodes. The call is made two times, and the answer is correct.
 

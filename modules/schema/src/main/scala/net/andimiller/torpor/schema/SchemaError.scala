@@ -78,6 +78,12 @@ object SchemaError {
       s"${origin.render}: type '$tpe' implements '$interface' but does not declare its field '$field'"
   }
 
+  final case class AmbiguousInterfaceResolver(tpe: String, field: String, interfaces: List[String], origin: Origin)
+      extends SchemaError {
+    def render: String =
+      s"${origin.render}: the field '$tpe.$field' can be served by the resolver of ${interfaces.map(i => s"'$i.$field'").mkString(" or ")}; add it to one interface only"
+  }
+
   final case class MissingInterface(tpe: String, interface: String, required: String, origin: Origin)
       extends SchemaError {
     def render: String =
