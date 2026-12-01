@@ -2,53 +2,33 @@ package net.andimiller.torpor.core
 
 import cats.Applicative
 import cats.effect.Resource
-import cats.syntax.all._
-import io.circe.Json
+import cats.syntax.all.*
 
 import scala.concurrent.duration.FiniteDuration
 
-/** What a hook may return in place of a value or in place of a throwable's message. The executor owns the path. */
+/** What the error mapper gives for a resolver's failure: the message and the code that the client reads. The executor
+  * adds the path.
+  */
 final case class HookError(message: String, code: String)
 
-/** The extension points: one type, defaulted to no-ops, so an application picks its logging, tracing and auth backend
-  * without the core depending on one.
+/** What an application can observe: a span and a timing for each plan node, and a timing for each query. Each has a
+  * default that does nothing, so an application picks its logging and tracing backend without a dependency in the core.
   *
-  * Hooks are code, not data: a resumed durable run uses the hooks of the `Torpor` it resumes through.
+  * Hooks only observe. They cannot change a result, so two sets of hooks always compose. The mapping of a resolver's
+  * failure to a client's error is not a hook, because only one mapper can decide.
+  *
+  * Hooks are code, not data: a durable run that resumes uses the hooks of the server that resumes it.
   */
 abstract class Hooks[F[_]](using protected val F: Applicative[F]) { self =>
 
-  /** A span around one plan node (one batch call), named by coordinate. */
+  /** A span around one plan node, which is one batch call. */
   def nodeSpan(coordinate: FieldCoordinate, level: Int): Resource[F, Unit] = Resource.unit[F]
 
-  /** After a node ran: timing and call counts, per coordinate. */
-  def onNode(coordinate: FieldCoordinate, level: Int, elapsed: FiniteDuration): F[Unit] =
-    F.unit
+  /** After a node ran. */
+  def onNode(coordinate: FieldCoordinate, level: Int, elapsed: FiniteDuration): F[Unit] = F.unit
 
-  /** After a request was planned and executed. */
+  /** After a request was planned and run. */
   def onQuery(query: String, elapsed: FiniteDuration): F[Unit] = F.unit
-
-  /** Runs once per node with every value it produced, keyed by encoded batch key (`""` for a root field). A `Left`
-    * replaces that value with a null and a field error; a missing key keeps the value unchanged.
-    */
-  def authorize(
-      coordinate: FieldCoordinate,
-      args: List[Argument],
-      values: Map[String, Json]
-  ): F[Map[String, Either[HookError, Json]]] =
-    F.pure(Map.empty)
-
-  /** Every resolver failure passes through here before it becomes a field error. The default hides the message of
-    * anything that is not a client's fault: a hostname in an exception is not the client's business.
-    */
-  def onError(coordinate: FieldCoordinate, throwable: Throwable): F[HookError] =
-    F.pure(
-      throwable match {
-        case e: InvalidInputException =>
-          HookError(Option(e.getMessage).getOrElse("invalid input"), FieldError.InvalidInput)
-        case _                        =>
-          HookError("internal error", FieldError.UpstreamUnavailable)
-      }
-    )
 
   def compose(other: Hooks[F]): Hooks[F] = new Hooks[F] {
     override def nodeSpan(coordinate: FieldCoordinate, level: Int): Resource[F, Unit]              =
@@ -57,15 +37,6 @@ abstract class Hooks[F[_]](using protected val F: Applicative[F]) { self =>
       self.onNode(coordinate, level, elapsed) *> other.onNode(coordinate, level, elapsed)
     override def onQuery(query: String, elapsed: FiniteDuration): F[Unit]                          =
       self.onQuery(query, elapsed) *> other.onQuery(query, elapsed)
-    override def authorize(
-        coordinate: FieldCoordinate,
-        args: List[Argument],
-        values: Map[String, Json]
-    ): F[Map[String, Either[HookError, Json]]]                                                     =
-      (self.authorize(coordinate, args, values), other.authorize(coordinate, args, values))
-        .mapN((first, second) => second ++ first)
-    override def onError(coordinate: FieldCoordinate, throwable: Throwable): F[HookError]          =
-      self.onError(coordinate, throwable)
   }
 }
 

@@ -26,7 +26,6 @@ final case class FieldError(message: String, path: List[PathSegment], code: Stri
 
 object FieldError {
   val MissingKey          = "MISSING_KEY"
-  val InvalidParentValue  = "INVALID_PARENT_VALUE"
   val UpstreamUnavailable = "UPSTREAM_UNAVAILABLE"
   val InvalidInput        = "INVALID_INPUT"
   val NullInNonNull       = "NULL_IN_NON_NULL"

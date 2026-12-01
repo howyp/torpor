@@ -1,21 +1,40 @@
 package net.andimiller.torpor.core
 
-/** SDL produced by the `schema"""…"""` macro: the text to merge, with every field coordinate it declares in its type.
+/** A fragment of SDL, as `schema.definition("""…""")` gives it. Its type carries the SDL text, so the macro that
+  * composes sources can merge the fragments.
   *
-  * The macro refines the value with one member per type, each with one member per field, so `sdl.Query.character`
-  * compiles only if the SDL declares `Query.character`, and an editor can complete it. The member's type names the
-  * coordinate's parent type and field, and carries the field's arguments, which is what types a root resolver's `args`.
+  * The macro refines the value with one member for each type, each with one member for each field. So
+  * `sdl.Query.character` compiles only if the SDL declares `Query.character`, and an editor can complete it.
   *
-  * `Required` is a tuple of `"Type.field"` literals: the fields a source serving this SDL must resolve, which are the
-  * ones it adds with `extend type` and those of the root types it declares.
+  * The fragment also holds its bindings, and the shape of the arguments of each field. A source asks it for the reader
+  * of each field that it resolves.
   */
-final class Sdl[Required <: Tuple](val text: String) extends Selectable {
+final class Sdl[Text <: String] private[torpor] (
+    val text: String,
+    private[torpor] val arguments: Map[FieldCoordinate, ArgumentShape],
+    private[torpor] val bindings: Map[String, Binding[?, ?]]
+) extends Selectable {
 
-  /** `sdl.Query`. The macro's refinement decides which names typecheck; this only builds the value. */
+  /** `sdl.Query`. The refinement of the macro decides which names compile; this only builds the value. */
   def selectDynamic(typeName: String): Sdl.TypeFields = Sdl.TypeFields(typeName)
+
+  /** Reads the arguments of a field of this fragment from the values of the plan. */
+  private[torpor] def readArguments(field: FieldCoordinate, written: List[Argument]): Either[String, Any] =
+    arguments.get(field) match {
+      case Some(shape) => shape.read(Value.ObjectValue(written.map(a => a.name -> a.value)), bindings)
+      case None        => Left(s"the fragment does not declare ${field.render}")
+    }
 }
 
 object Sdl {
+
+  /** The name of the type member that holds the Scala type of a binding: `bound Date`. No source code can write this
+    * name. The fragment macro writes these members, and the macro that composes sources reads them.
+    */
+  private[torpor] val BoundPrefix = "bound "
+
+  /** The same, for a result binding: `result ID as PetId`. */
+  private[torpor] val ResultPrefix = "result "
 
   final class TypeFields(typeName: String) extends Selectable {
     def selectDynamic(fieldName: String): FieldCoordinate = FieldCoordinate(typeName, fieldName)
