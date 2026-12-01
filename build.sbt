@@ -39,6 +39,7 @@ lazy val schema = (project in file("modules/schema"))
     name := "torpor-schema",
     libraryDependencies ++= Seq(
       "org.sangria-graphql" %% "sangria-ast"    % sangriaVersion,
+      "org.sangria-graphql" %% "sangria-core"   % sangriaVersion,
       "org.sangria-graphql" %% "sangria-parser" % sangriaVersion,
       "org.typelevel"       %% "cats-core"      % catsVersion,
       "org.scalameta"       %% "munit"          % munitVersion % Test
@@ -64,7 +65,7 @@ lazy val testkit = (project in file("modules/testkit"))
   )
 
 lazy val source = (project in file("modules/source"))
-  .dependsOn(core, schema, snapshot, macros % Test)
+  .dependsOn(core, schema, snapshot, macros % Test, relay % Test)
   .settings(commonSettings)
   .settings(
     name := "torpor-source",
@@ -125,12 +126,17 @@ lazy val http = (project in file("modules/http"))
   )
 
 lazy val conformance = (project in file("modules/conformance"))
-  .dependsOn(schema)
+  .dependsOn(core, schema, macros, source, snapshot, explain, relay, http, testkit)
   .settings(commonSettings)
   .settings(
-    name                                   := "torpor-conformance",
-    publish / skip                         := true,
-    libraryDependencies += "org.scalameta" %% "munit" % munitVersion % Test
+    name           := "torpor-conformance",
+    publish / skip := true,
+    // the test of the public API reads the TASTy files with the class path of the JVM, so it needs its own JVM
+    Test / fork    := true,
+    libraryDependencies ++= Seq(
+      "org.scalameta"  %% "munit"                  % munitVersion       % Test,
+      "org.scala-lang" %% "scala3-tasty-inspector" % scalaVersion.value % Test
+    )
   )
 
 // Example: EVE Online's ESI, unauthenticated, with the required custom User-Agent.

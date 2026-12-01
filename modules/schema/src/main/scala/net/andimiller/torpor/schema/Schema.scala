@@ -9,7 +9,11 @@ final case class Schema(
     query: Option[String],
     mutation: Option[String],
     subscription: Option[String]
-) {
+)(private[torpor] val sangria: SangriaSchema) {
+
+  /** The schema as one SDL document, with the types in the order of their names. */
+  def render: String = sangria.render
+
   def typeDef(name: String): Option[TypeDef] = types.get(name)
 
   def rootType: Option[TypeDef] = query.flatMap(types.get)
@@ -45,6 +49,10 @@ object Schema {
   def declarations(fragment: SdlFragment): Either[NonEmptyChain[SchemaError], List[TypeDef]] =
     SangriaBridge.parse(fragment).map(parsed => parsed.types ++ parsed.extensions.map(_.tpe))
 
+  /** The types that a fragment defines, without the types that it only extends. A fragment can bind these. */
+  def definitions(fragment: SdlFragment): Either[NonEmptyChain[SchemaError], List[TypeDef]] =
+    SangriaBridge.parse(fragment).map(_.types)
+
   /** The fields a fragment's source must resolve, as `Type.field`: every field it adds with `extend type`, and every
     * field of a root type it declares. The `schema` macro records these in the SDL's type, so assembling sources can
     * check them when the code compiles; startup applies the same rule to the merged schema.
@@ -71,21 +79,65 @@ object Schema {
     val (roots, rootResolutionErrors) = resolveRoots(extended, explicitRoots.byOp)
 
     val errors = NonEmptyChain.fromSeq(
-      parseErrors ++ rootErrors ++ definitionErrors ++ extensionErrors ++ rootResolutionErrors
+      parseErrors ++ rootErrors ++ definitionErrors ++ extensionErrors ++ rootResolutionErrors ++
+        typeSystemErrors(extended, roots)
     )
 
     errors match {
       case Some(nec) => Left(nec)
       case None      =>
-        Right(
-          Schema(
-            extended,
-            query = roots.get(RootOperation.Query),
-            mutation = roots.get(RootOperation.Mutation),
-            subscription = roots.get(RootOperation.Subscription)
-          )
-        )
+        // The fragments compose. Sangria now checks the result as one GraphQL schema.
+        SangriaSchema.build(parsed.map(_.document), synthesizableRoots) match {
+          case Left(reasons)  => Left(NonEmptyChain.fromSeq(reasons.map(SchemaError.Invalid(_))).get)
+          case Right(sangria) =>
+            Right(
+              Schema(
+                extended,
+                query = roots.get(RootOperation.Query),
+                mutation = roots.get(RootOperation.Mutation),
+                subscription = roots.get(RootOperation.Subscription)
+              )(sangria)
+            )
+        }
     }
+  }
+
+  private val builtinScalars = Set("Int", "Float", "String", "Boolean", "ID")
+
+  /** Four rules of the specification that Sangria does not apply to SDL. The first two are checked here for one more
+    * reason: Sangria copies a missing interface field to the type, and the copy has no source that owns it.
+    */
+  private def typeSystemErrors(types: Map[String, TypeDef], roots: Map[RootOperation, String]): Vector[SchemaError] = {
+    val implementers = types.values.toVector.sortBy(_.name)
+
+    val missingFields = for {
+      tpe       <- implementers
+      name      <- tpe.interfaces
+      interface <- types.get(name).toVector
+      field     <- interface.fields
+      if !tpe.fields.exists(_.name == field.name)
+    } yield SchemaError.MissingInterfaceField(tpe.name, name, field.name, tpe.origin)
+
+    val missingInterfaces = for {
+      tpe       <- implementers
+      name      <- tpe.interfaces
+      interface <- types.get(name).toVector
+      required  <- interface.interfaces
+      if !tpe.interfaces.contains(required)
+    } yield SchemaError.MissingInterface(tpe.name, name, required, tpe.origin)
+
+    val sharedRoots = roots.toVector
+      .groupMap(_._2)(_._1.label)
+      .collect {
+        case (tpe, operations) if operations.size > 1 => SchemaError.SharedRoot(tpe, operations.sorted.toList)
+      }
+      .toVector
+
+    val reserved = implementers.collect {
+      case tpe if builtinScalars(tpe.name) => SchemaError.ReservedTypeName(tpe.name, tpe.origin)
+    }
+
+    missingFields ++ missingInterfaces ++ sharedRoots ++ reserved
   }
 
   private final case class RootDeclarations(byOp: Map[RootOperation, Root], errors: Vector[SchemaError])

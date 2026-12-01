@@ -73,23 +73,6 @@ object Codecs {
       (c.get[String]("message"), c.get[List[PathSegment]]("path"), c.get[String]("code")).mapN(FieldError(_, _, _))
     )
 
-  implicit val nodeResultEncoder: Encoder[NodeResult] =
-    Encoder.instance(r =>
-      Json.obj(
-        "values" := r.values.map { case (path, json) => Json.obj("path" := path.asJson, "value" := json) },
-        "errors" := r.errors.toList.asJson
-      )
-    )
-  implicit val nodeResultDecoder: Decoder[NodeResult] =
-    Decoder.instance { c =>
-      val values = c
-        .get[List[Json]]("values")
-        .flatMap(_.traverse { entry =>
-          (entry.hcursor.get[List[PathSegment]]("path"), entry.hcursor.get[Json]("value")).mapN(_ -> _)
-        })
-      (values, c.get[List[FieldError]]("errors")).mapN((v, e) => NodeResult(v, Chain.fromSeq(e)))
-    }
-
   implicit val typeRefEncoder: Encoder[TypeRef] = Encoder.instance {
     case TypeRef.Named(name) => Json.obj("named" := name)
     case TypeRef.ListOf(of)  => Json.obj("list" := typeRefEncoder(of))

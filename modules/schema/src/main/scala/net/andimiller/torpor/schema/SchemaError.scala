@@ -66,4 +66,37 @@ object SchemaError {
     def render: String =
       s"${origin.render}: root $operation type '$tpe' is not defined by any source"
   }
+
+  final case class DirectiveUnsupported(origin: Origin, name: String) extends SchemaError {
+    def render: String =
+      s"${origin.render}: directive '@$name' is not supported in SDL; only '@deprecated' and '@specifiedBy' are"
+  }
+
+  final case class MissingInterfaceField(tpe: String, interface: String, field: String, origin: Origin)
+      extends SchemaError {
+    def render: String =
+      s"${origin.render}: type '$tpe' implements '$interface' but does not declare its field '$field'"
+  }
+
+  final case class MissingInterface(tpe: String, interface: String, required: String, origin: Origin)
+      extends SchemaError {
+    def render: String =
+      s"${origin.render}: type '$tpe' implements '$interface', so it must also implement '$required'"
+  }
+
+  final case class SharedRoot(tpe: String, operations: List[String]) extends SchemaError {
+    def origin: Origin = Origin("<merged schema>")
+    def render: String =
+      s"type '$tpe' is the root of ${operations.mkString(" and ")}; each operation needs a different root type"
+  }
+
+  final case class ReservedTypeName(name: String, origin: Origin) extends SchemaError {
+    def render: String = s"${origin.render}: a type cannot have the name of the built-in scalar '$name'"
+  }
+
+  /** The fragments compose, but the result is not a valid GraphQL schema. */
+  final case class Invalid(detail: String) extends SchemaError {
+    def origin: Origin = Origin("<merged schema>")
+    def render: String = s"the merged schema is not valid: $detail"
+  }
 }

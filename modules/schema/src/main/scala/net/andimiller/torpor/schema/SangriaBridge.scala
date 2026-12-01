@@ -14,7 +14,13 @@ import scala.util.{Failure, Success}
   */
 private[schema] object SangriaBridge {
 
-  final case class Parsed(source: String, types: List[TypeDef], extensions: List[Extension], roots: List[Root])
+  final case class Parsed(
+      source: String,
+      types: List[TypeDef],
+      extensions: List[Extension],
+      roots: List[Root],
+      document: ast.Document
+  )
 
   /** A type extension, carrying only the parts it adds. */
   final case class Extension(tpe: TypeDef, origin: Origin)
@@ -168,9 +174,39 @@ private[schema] object SangriaBridge {
         errors += SchemaError.ExecutableDefinitionFound(at(f.location), "fragment")
     }
 
+    // Torpor reads two directives in SDL. Sangria does not check a directive in SDL, so each other one is refused.
+    document.definitions.flatMap(directivesIn).foreach { directive =>
+      if (!supportedDirectives(directive.name))
+        errors += SchemaError.DirectiveUnsupported(at(directive.location), directive.name)
+    }
+
     NonEmptyChain.fromSeq(errors.result()) match {
       case Some(nec) => Left(nec)
-      case None      => Right(Parsed(source, types.result(), extensions.result(), roots.result()))
+      case None      => Right(Parsed(source, types.result(), extensions.result(), roots.result(), document))
+    }
+  }
+
+  private val supportedDirectives = Set("deprecated", "specifiedBy")
+
+  private def directivesIn(definition: ast.Definition): Vector[ast.Directive] = {
+    def ofFields(fields: Vector[ast.FieldDefinition]): Vector[ast.Directive] =
+      fields.flatMap(field => field.directives ++ field.arguments.flatMap(_.directives))
+    definition match {
+      case d: ast.ObjectTypeDefinition               => d.directives ++ ofFields(d.fields)
+      case d: ast.ObjectTypeExtensionDefinition      => d.directives ++ ofFields(d.fields)
+      case d: ast.InterfaceTypeDefinition            => d.directives ++ ofFields(d.fields)
+      case d: ast.InterfaceTypeExtensionDefinition   => d.directives ++ ofFields(d.fields)
+      case d: ast.InputObjectTypeDefinition          => d.directives ++ d.fields.flatMap(_.directives)
+      case d: ast.InputObjectTypeExtensionDefinition => d.directives ++ d.fields.flatMap(_.directives)
+      case d: ast.EnumTypeDefinition                 => d.directives ++ d.values.flatMap(_.directives)
+      case d: ast.EnumTypeExtensionDefinition        => d.directives ++ d.values.flatMap(_.directives)
+      case d: ast.UnionTypeDefinition                => d.directives
+      case d: ast.UnionTypeExtensionDefinition       => d.directives
+      case d: ast.ScalarTypeDefinition               => d.directives
+      case d: ast.ScalarTypeExtensionDefinition      => d.directives
+      case d: ast.SchemaDefinition                   => d.directives
+      case d: ast.SchemaExtensionDefinition          => d.directives
+      case _                                         => Vector.empty
     }
   }
 
@@ -233,18 +269,15 @@ private[schema] object SangriaBridge {
 
   // ---- executable documents ------------------------------------------------------------------
 
-  def parseExecutable(
-      source: String,
-      text: String
-  ): Either[NonEmptyChain[ValidationError], ExecutableDocument] =
+  def parseQuery(source: String, text: String): Either[NonEmptyChain[ValidationError], ast.Document] =
     QueryParser.parse(text) match {
       case Failure(e)        =>
         val detail = Option(e.getMessage).getOrElse(e.toString)
-        Left(NonEmptyChain.one(ValidationError(ValidationRule.DocumentSyntax, detail, Origin(source))))
-      case Success(document) => translateExecutable(source, document)
+        Left(NonEmptyChain.one(ValidationError(ValidationError.Syntax, detail, Origin(source))))
+      case Success(document) => Right(document)
     }
 
-  private def translateExecutable(
+  def translateExecutable(
       source: String,
       document: ast.Document
   ): Either[NonEmptyChain[ValidationError], ExecutableDocument] = {
@@ -274,7 +307,7 @@ private[schema] object SangriaBridge {
         )
       case other                      =>
         errors += ValidationError(
-          ValidationRule.ExecutableDefinitions,
+          "ExecutableDefinitions",
           s"a query document may only contain operations and fragments, but found: ${definitionKind(other)}",
           origin(source, other.location)
         )
@@ -327,7 +360,7 @@ private[schema] object SangriaBridge {
   private def directive(source: String, directive: ast.Directive): Directive =
     Directive(directive.name, directive.arguments.toList.map(argument(source, _)), origin(source, directive.location))
 
-  private def toValue(node: ast.Value): Value =
+  def toValue(node: ast.Value): Value =
     node match {
       case v: ast.IntValue        => Value.IntValue(BigInt(v.value))
       case v: ast.BigIntValue     => Value.IntValue(v.value)

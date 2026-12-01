@@ -6,8 +6,6 @@ import io.circe.syntax._
 import io.circe.Json
 import net.andimiller.torpor.core.*
 import net.andimiller.torpor.snapshot.Codecs.*
-import net.andimiller.hedgehogs.dag.visitor.DagSnapshot
-import net.andimiller.hedgehogs.dag.visitor.circe.DagSnapshotCodecs.*
 
 final case class RunId(value: String)
 final case class Revision(value: Long)
@@ -24,11 +22,14 @@ enum StoreError(val render: String) {
 
 /** A stored run: the plan (for assembly on the far side), the hedgehogs snapshot, and the schema it was planned
   * against. `revision` is the compare-and-swap token.
+  *
+  * `run` is the snapshot as JSON. Only the runtime that made it can read it, because only that runtime has the codecs
+  * of the resolver results. A store does not look inside.
   */
 final case class StoredRun(
     schemaHash: String,
     plan: Plan,
-    run: DagSnapshot[NodeId, PlanNode, NodeResult, Json, Unit],
+    run: Json,
     revision: Revision,
     /** True between a resume claiming the run and that resume finishing or suspending again. A claimed run cannot be
       * claimed, which is what stops two webhooks running the same downstream work.
@@ -56,7 +57,7 @@ object StoredRun {
       _        <- Either.cond(version == Version, (), s"snapshot version $version, expected $Version")
       hash     <- cursor.get[String]("schemaHash").left.map(_.message)
       plan     <- cursor.get[Plan]("plan").left.map(_.message)
-      run      <- cursor.get[DagSnapshot[NodeId, PlanNode, NodeResult, Json, Unit]]("run").left.map(_.message)
+      run      <- cursor.get[Json]("run").left.map(_.message)
       revision <- cursor.get[Long]("revision").left.map(_.message)
       claimed  <- cursor.get[Boolean]("claimed").orElse(Right(false)).left.map(_.message)
     } yield StoredRun(hash, plan, run, Revision(revision), claimed)

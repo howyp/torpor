@@ -191,4 +191,79 @@ class SchemaMergeSuite extends munit.FunSuite {
     assert(clue(errors).exists(_.contains("type 'Pet' is defined twice")))
     assert(clue(errors).exists(_.contains("cannot extend type 'Nope'")))
   }
+
+  // ---- rules of the specification that Sangria does not apply to SDL --------------------------------------------
+
+  private def errorsOf(sdl: String): List[SchemaError] =
+    Schema.merge(List(SdlFragment("a", sdl))).fold(_.toChain.toList, _ => Nil)
+
+  test("an object must declare each field of an interface that it implements") {
+    val errors =
+      errorsOf("interface Node { id: ID! } type Pet implements Node { name: String } type Query { pet: Pet }")
+    assertEquals(
+      errors.collect { case e: SchemaError.MissingInterfaceField => (e.tpe, e.interface, e.field) },
+      List(("Pet", "Node", "id"))
+    )
+  }
+
+  test("an interface must declare each field of its own interface") {
+    val errors = errorsOf(
+      "interface Node { id: ID! } interface Named implements Node { name: String } type Query { named: Named }"
+    )
+    assertEquals(
+      errors.collect { case e: SchemaError.MissingInterfaceField => (e.tpe, e.interface, e.field) },
+      List(("Named", "Node", "id"))
+    )
+  }
+
+  test("a field that another source adds to the type counts as declared") {
+    val merged = Schema.merge(
+      List(
+        SdlFragment(
+          "a",
+          "interface Node { id: ID! } type Pet implements Node { name: String } type Query { pet: Pet }"
+        ),
+        SdlFragment("b", "extend type Pet { id: ID! }")
+      )
+    )
+    assert(merged.isRight, merged.left.map(_.toChain.toList.map(_.render)))
+  }
+
+  test("an object must declare each interface that its interface implements") {
+    val errors = errorsOf(
+      """interface Node { id: ID! }
+        |interface Named implements Node { id: ID! name: String }
+        |type Pet implements Named { id: ID! name: String }
+        |type Query { pet: Pet }""".stripMargin
+    )
+    assertEquals(
+      errors.collect { case e: SchemaError.MissingInterface => (e.tpe, e.interface, e.required) },
+      List(("Pet", "Named", "Node"))
+    )
+  }
+
+  test("the query type and the mutation type must be different types") {
+    val errors = errorsOf("schema { query: Root mutation: Root } type Root { a: Int }")
+    assertEquals(
+      errors.collect { case e: SchemaError.SharedRoot => (e.tpe, e.operations) },
+      List(("Root", List("mutation", "query")))
+    )
+  }
+
+  test("a type cannot have the name of a built-in scalar") {
+    val errors = errorsOf("type String { a: Int } type Query { a: Int }")
+    assertEquals(errors.collect { case e: SchemaError.ReservedTypeName => e.name }, List("String"))
+  }
+
+  test("a directive in SDL that is not @deprecated or @specifiedBy is refused, where it is") {
+    val errors = errorsOf(
+      """scalar Instant @specifiedBy(url: "https://example.com/instant")
+        |type Pet @key(fields: "id") { id: ID! old: String @deprecated name(short: Boolean @hint): String @cached }
+        |type Query { pet: Pet }""".stripMargin
+    )
+    assertEquals(
+      errors.collect { case e: SchemaError.DirectiveUnsupported => (e.name, e.origin.line) }.sorted,
+      List(("cached", Some(2)), ("hint", Some(2)), ("key", Some(2)))
+    )
+  }
 }

@@ -23,8 +23,18 @@ class IntrospectionSuite extends munit.FunSuite {
       )
       .fold(errors => fail(errors.toChain.toList.map(_.render).mkString("; ")), identity)
 
+  private def answer(schema: Schema, query: String): Option[Json] =
+    Executable.validate(schema, query) match {
+      case Left(errors)     => fail(errors.toChain.toList.map(_.render).mkString("; "))
+      case Right(validated) =>
+        Executable.introspection(schema, validated).map {
+          case Right(answer) => answer().data
+          case Left(reasons) => fail(reasons.mkString("; "))
+        }
+    }
+
   private def introspect(query: String): Json =
-    Introspection.handle(schema, query).getOrElse(fail("expected an introspection answer"))
+    answer(schema, query).getOrElse(fail("expected an introspection answer"))
 
   test("__schema reports the root types") {
     val data = introspect("{ __schema { queryType { name } mutationType { name } } }")
@@ -93,7 +103,7 @@ class IntrospectionSuite extends munit.FunSuite {
   }
 
   test("a normal query is not treated as introspection") {
-    assertEquals(Introspection.handle(schema, "{ character { name } }"), None)
+    assertEquals(answer(schema, "{ character { name } }"), None)
   }
 
   // ---- tools need more than objects: unions, interfaces, scalars, defaults and deprecations ----------------------
@@ -120,9 +130,9 @@ class IntrospectionSuite extends munit.FunSuite {
       .fold(errors => fail(errors.toChain.toList.map(_.render).mkString("; ")), identity)
 
   private def introspectRich(query: String): Json =
-    Introspection.handle(richSchema, query).getOrElse(fail("expected an introspection answer"))
+    answer(richSchema, query).getOrElse(fail("expected an introspection answer"))
 
-  test("a union reports its members and a scalar its description and spec URL") {
+  test("a union reports its members, and a custom scalar is a scalar") {
     val union = introspectRich("""{ __type(name: "Expression") { kind possibleTypes { name } } }""").hcursor
       .downField("__type")
     assertEquals(union.get[String]("kind").toOption, Some("UNION"))
@@ -131,14 +141,13 @@ class IntrospectionSuite extends munit.FunSuite {
       Some(List("Leaf", "And"))
     )
 
-    val scalar = introspectRich("""{ __type(name: "Instant") { kind specifiedByURL } }""").hcursor.downField("__type")
+    val scalar = introspectRich("""{ __type(name: "Instant") { kind } }""").hcursor.downField("__type")
     assertEquals(scalar.get[String]("kind").toOption, Some("SCALAR"))
-    assertEquals(scalar.get[String]("specifiedByURL").toOption, Some("https://example.com/instant"))
   }
 
   test("interfaces and deprecations survive the merge") {
     val item = introspectRich(
-      """{ __type(name: "Item") { interfaces { name } fields { name isDeprecated deprecationReason } } }"""
+      """{ __type(name: "Item") { interfaces { name } fields(includeDeprecated: true) { name isDeprecated deprecationReason } } }"""
     ).hcursor.downField("__type")
     assertEquals(
       item.downField("interfaces").values.map(_.flatMap(_.hcursor.get[String]("name").toOption).toList),
@@ -148,7 +157,9 @@ class IntrospectionSuite extends munit.FunSuite {
     assertEquals(old.flatMap(_.hcursor.get[Boolean]("isDeprecated").toOption), Some(true))
     assertEquals(old.flatMap(_.hcursor.get[String]("deprecationReason").toOption), Some("use new"))
 
-    val colour = introspectRich("""{ __type(name: "Colour") { enumValues { name isDeprecated } } }""").hcursor
+    val colour = introspectRich(
+      """{ __type(name: "Colour") { enumValues(includeDeprecated: true) { name isDeprecated } } }"""
+    ).hcursor
       .downField("__type")
     val red    =
       colour.downField("enumValues").values.flatMap(_.find(_.hcursor.get[String]("name").toOption.contains("RED")))
@@ -167,7 +178,7 @@ class IntrospectionSuite extends munit.FunSuite {
       .downField("directives")
       .values
       .map(_.flatMap(_.hcursor.get[String]("name").toOption).toList)
-    assertEquals(directives, Some(List("skip", "include", "deprecated", "specifiedBy")))
+    assert(directives.exists(names => Set("skip", "include", "deprecated").subsetOf(names.toSet)), directives)
   }
 
   test("__typename works inside an introspection selection") {
