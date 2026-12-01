@@ -22,7 +22,6 @@ import net.andimiller.torpor.schema.Argument as QueryArgument
 enum PlanErrorKind(val label: String) {
   case MissingRoot extends PlanErrorKind("missing root type")
   case InvalidField extends PlanErrorKind("invalid field")
-  case MissingVariable extends PlanErrorKind("missing variable")
   case MergeConflict extends PlanErrorKind("merge conflict")
   case InvalidValue extends PlanErrorKind("invalid value")
   case LimitExceeded extends PlanErrorKind("limit exceeded")
@@ -71,6 +70,10 @@ object Planner {
 
     private var nodes   = List.empty[PlanNode]
     private var counter = 0
+    // how many fields are planned, and if that is over the limit. The planner stops there: a field that is planned
+    // once per implementer can make a large plan from a small query.
+    private var planned = 0
+    private var tooMany = false
     private val errors  = Vector.newBuilder[PlanError]
 
     def run(): Either[NonEmptyChain[PlanError], Plan] = {
@@ -98,10 +101,10 @@ object Planner {
           operation.origin
         )
       }
-      if (plan.fieldCount > limits.maxFields) {
+      if (tooMany || plan.fieldCount > limits.maxFields) {
         error(
           PlanErrorKind.LimitExceeded,
-          s"query has ${plan.fieldCount} fields, which exceeds maxFields ${limits.maxFields}",
+          s"query has more than ${limits.maxFields} fields, which exceeds maxFields ${limits.maxFields}",
           operation.origin
         )
       }
@@ -154,20 +157,23 @@ object Planner {
             fieldDefinition(parent, field.name, field.origin).foreach { definition =>
               // An implementer may serve an interface's field with a resolver, which the interface's own definition
               // cannot say. So the field is planned once per type the value can be, as `... on T { field }` would be.
-              val implementers =
+              val implementers                                      =
                 if (parent.kind == TypeKind.InterfaceType && field.name != "__typename")
                   (if (inherited.nonEmpty) inherited else possibleTypes(parent.name)).flatMap(schema.types.get)
                 else Nil
+              val served                                            = implementers.flatMap { implementer =>
+                fieldDefinition(implementer, field.name, field.origin).map(implementer -> _)
+              }
+              // Where each implementer holds the field in its value, with the type that the interface declares, one
+              // plan of the field is right for each of them. So a query does not grow by the number of implementers,
+              // in its count of fields or in the size of its plan.
+              val asDeclared                                        = !definition.fromExtension &&
+                served.forall { case (_, own) => !own.fromExtension && own.tpe == definition.tpe }
 
               // each definition the field is planned with, the type it is defined on, and the types it applies to
               val plannedAs: List[(FieldDef, String, List[String])] =
-                if (implementers.isEmpty) List((definition, parent.name, inherited))
-                else
-                  implementers.flatMap { implementer =>
-                    fieldDefinition(implementer, field.name, field.origin).map { served =>
-                      (served, implementer.name, List(implementer.name))
-                    }
-                  }
+                if (implementers.isEmpty || asDeclared) List((definition, parent.name, inherited))
+                else served.map { case (implementer, own) => (own, implementer.name, List(implementer.name)) }
 
               plannedAs.foreach { case (served, condition, applies) =>
                 collected += RawField(
@@ -302,7 +308,7 @@ object Planner {
       else first.filter(second.contains).distinct
 
     private def arguments(field: RawField): List[(String, Value)] =
-      field.args.sortBy(_.name).map(a => a.name -> substitute(a.value, a.origin))
+      field.args.sortBy(_.name).map(a => a.name -> a.value)
 
     private def planSelectionSet(
         parent: TypeDef,
@@ -310,14 +316,17 @@ object Planner {
         level: Int,
         parentNode: Option[NodeId],
         atRoot: Boolean
-    ): SelectionSet = {
-      val selections = fields.flatMap { raw =>
+    ): SelectionSet                                               = if (tooMany) SelectionSet.empty
+    else {
+      planned += fields.size
+      tooMany = planned > limits.maxFields
+      val selections = (if (tooMany) Nil else fields).flatMap { raw =>
         if (raw.name == "__typename") {
           Some(TypeNameField(raw.responseKey, raw.condition))
         } else {
           val definition = raw.definition
           val childName  = definition.tpe.named
-          val args       = planArguments(definition, raw)
+          val args       = planArguments(raw)
 
           if (isLeaf(childName)) {
             // a leaf added by `extend type` is served by its own resolver, exactly like a composite extension field
@@ -405,215 +414,41 @@ object Planner {
       }
 
     private def booleanArgument(directive: Directive): Option[Boolean] =
-      directive.args.find(_.name == "if") match {
-        case None      => None
-        case Some(arg) =>
-          substitute(arg.value, arg.origin) match {
-            case Value.BooleanValue(value) => Some(value)
-            case other                     =>
-              error(
-                PlanErrorKind.InvalidValue,
-                s"directive '@${directive.name}' expects a boolean 'if', got $other",
-                arg.origin
-              )
-              None
-          }
-      }
-
-    /** A variable declared with a nullable type may be given no value: the spec reads it as absent, not as an error. */
-    private def optional(variable: String): Boolean =
-      operation.variables.find(_.name == variable).exists(!_.tpe.isNonNull)
-
-    /** Variables are resolved here, once, so the plan only ever holds literals. */
-    private def substitute(value: Value, at: Origin): Value =
-      value match {
-        case Value.VariableValue(name) =>
-          variables.get(name).orElse(operation.variables.find(_.name == name).flatMap(_.default)) match {
-            case Some(resolved)         => resolved
-            case None if optional(name) => Value.NullValue
-            case None                   =>
-              error(PlanErrorKind.MissingVariable, s"variable '$$$name' has no value", at)
-              Value.NullValue
-          }
-        case Value.ListValue(values)   => Value.ListValue(values.map(substitute(_, at)))
-        case Value.ObjectValue(fields) => Value.ObjectValue(fields.map { case (name, v) => name -> substitute(v, at) })
-        case other                     => other
+      coerced.flatMap { variables =>
+        val written = directive.args.map(argument => argument.name -> argument.value)
+        schema.sangria.directive(directive.name, written, variables) match {
+          case Left(reasons) =>
+            reasons.foreach(error(PlanErrorKind.InvalidValue, _, directive.origin))
+            None
+          case Right(values) => values.collectFirst { case ("if", Value.BooleanValue(value)) => value }
+        }
       }
 
     // ---- arguments --------------------------------------------------------------------------
 
-    /** Fill SDL defaults, substitute variables, and coerce each argument to its declared type, so the plan holds values
-      * a resolver's decoder accepts and a bad client value is a request error, not a resolver failure.
+    /** The variables of the operation, coerced one time. `None` when a value does not fit: the plan then has an error,
+      * and no argument is read.
       */
-    private def planArguments(definition: FieldDef, raw: RawField): List[Argument] = {
-      val specs = definition.args.map(spec => spec.name -> spec).toMap
+    private lazy val coerced: Option[SangriaSchema.Variables] =
+      schema.sangria.variables(validated.parsed.document, operation.name, variables) match {
+        case Left(reasons) =>
+          reasons.foreach(error(PlanErrorKind.InvalidValue, _, operation.origin))
+          None
+        case Right(values) => Some(values)
+      }
 
-      val providedArgs = raw.args.flatMap { argument =>
-        specs.get(argument.name) match {
-          case None       =>
-            // unknown arguments are a validation error; keep the value so the plan does not silently change
-            Some(Argument(argument.name, substitute(argument.value, argument.origin)))
-          case Some(spec) =>
-            val value = argument.value match {
-              case Value.VariableValue(name) =>
-                variables
-                  .get(name)
-                  .orElse(operation.variables.find(_.name == name).flatMap(_.default))
-                  .orElse(spec.default) match {
-                  case Some(resolved)         => Some(resolved)
-                  // the argument is left out, as if the query had not written it
-                  case None if optional(name) => None
-                  case None                   =>
-                    error(PlanErrorKind.MissingVariable, s"variable '$$$name' has no value", argument.origin)
-                    None
-                }
-              case other                     =>
-                Some(substitute(other, argument.origin))
-            }
-            value.flatMap(v => coerce(v, spec.tpe, argument.origin, s"${definition.name}.${spec.name}")).map { v =>
-              Argument(argument.name, v)
-            }
+    /** Sangria fills the SDL defaults, substitutes the variables and coerces each argument to its declared type. The
+      * plan holds the result, so a bad client value is a request error and not a resolver failure.
+      */
+    private def planArguments(raw: RawField): List[Argument] =
+      coerced.toList.flatMap { variables =>
+        val written = raw.args.map(argument => argument.name -> argument.value)
+        schema.sangria.arguments(raw.condition, raw.name, written, variables) match {
+          case Left(reasons) =>
+            reasons.foreach(error(PlanErrorKind.InvalidValue, _, raw.origin))
+            Nil
+          case Right(values) => values.map((name, value) => Argument(name, value))
         }
-      }
-
-      val defaults = definition.args
-        .filter(spec => spec.default.isDefined && !raw.args.exists(_.name == spec.name))
-        .flatMap(spec =>
-          coerce(spec.default.get, spec.tpe, raw.origin, s"${definition.name}.${spec.name}").map { value =>
-            Argument(spec.name, value)
-          }
-        )
-
-      (providedArgs ++ defaults).sortBy(_.name)
-    }
-
-    /** GraphQL input coercion: nullability, lists, the built-in scalars, enums and input objects. A value that does not
-      * fit is a plan error, which is a request error per the spec. Custom scalars pass through to the resolver's
-      * decoder.
-      */
-    private def coerce(value: Value, tpe: TypeRef, at: Origin, path: String): Option[Value] =
-      value match {
-        // null fits every nullable type, which is also how an input object's omitted fields arrive
-        case Value.NullValue if tpe.isNonNull =>
-          error(PlanErrorKind.InvalidValue, s"$path is non-null, but null was given", at)
-          None
-        case Value.NullValue                  => Some(Value.NullValue)
-        case present                          => coercePresent(present, tpe, at, path)
-      }
-
-    /** Coerces a value other than null, so only its type decides what it may be. */
-    private def coercePresent(value: Value, tpe: TypeRef, at: Origin, path: String): Option[Value] =
-      tpe match {
-        case TypeRef.NonNull(inner) => coercePresent(value, inner, at, path)
-
-        case TypeRef.ListOf(element) =>
-          value match {
-            case Value.ListValue(vs) =>
-              val coerced = vs.map(v => coerce(v, element, at, path).getOrElse(Value.NullValue))
-              Some(Value.ListValue(coerced))
-            case single              =>
-              // a single value where a list is expected is a one-element list, per the spec
-              coerce(single, element, at, path).map(v => Value.ListValue(List(v)))
-          }
-
-        case TypeRef.Named("Int") =>
-          value match {
-            case Value.IntValue(v) if v.isValidInt => Some(value)
-            case Value.IntValue(_)                 =>
-              error(PlanErrorKind.InvalidValue, s"$path is an Int, but the value does not fit in 32 bits", at)
-              None
-            case other                             =>
-              error(PlanErrorKind.InvalidValue, s"$path is an Int, but got $other", at)
-              None
-          }
-
-        case TypeRef.Named("Float") =>
-          value match {
-            case Value.FloatValue(_) => Some(value)
-            case Value.IntValue(v)   => Some(Value.FloatValue(BigDecimal(v)))
-            case other               =>
-              error(PlanErrorKind.InvalidValue, s"$path is a Float, but got $other", at)
-              None
-          }
-
-        case TypeRef.Named("String") =>
-          value match {
-            case Value.StringValue(_) => Some(value)
-            case other                =>
-              error(PlanErrorKind.InvalidValue, s"$path is a String, but got $other", at)
-              None
-          }
-
-        case TypeRef.Named("Boolean") =>
-          value match {
-            case Value.BooleanValue(_) => Some(value)
-            case other                 =>
-              error(PlanErrorKind.InvalidValue, s"$path is a Boolean, but got $other", at)
-              None
-          }
-
-        case TypeRef.Named("ID") =>
-          value match {
-            case Value.StringValue(_) | Value.IntValue(_) => Some(value)
-            case other                                    =>
-              error(PlanErrorKind.InvalidValue, s"$path is an ID, but got $other", at)
-              None
-          }
-
-        case TypeRef.Named(name) =>
-          schema.types.get(name) match {
-            case Some(tpe) if tpe.kind == TypeKind.EnumType =>
-              val allowed = tpe.enumValues.map(_.name).toSet
-              value match {
-                case Value.EnumValue(v) if allowed(v)   => Some(value)
-                case Value.StringValue(v) if allowed(v) => Some(value)
-                case other                              =>
-                  error(PlanErrorKind.InvalidValue, s"$path is enum '$name', but got $other", at)
-                  None
-              }
-
-            case Some(tpe) if tpe.kind == TypeKind.InputObjectType =>
-              coerceInputObject(value, tpe, at, path)
-
-            case _ =>
-              // custom scalar, or a type the validator will report
-              Some(value)
-          }
-      }
-
-    private def coerceInputObject(
-        value: Value,
-        tpe: TypeDef,
-        at: Origin,
-        path: String
-    ): Option[Value] =
-      value match {
-        case Value.ObjectValue(provided) =>
-          val givenFields = provided.toMap
-          val known       = tpe.fields.map(_.name).toSet
-          givenFields.keys
-            .filterNot(known)
-            .foreach(field => error(PlanErrorKind.InvalidValue, s"$path has no field '$field'", at))
-          val fields      = tpe.fields.map { field =>
-            givenFields.get(field.name) match {
-              case Some(v) => coerce(v, field.tpe, at, s"$path.${field.name}")
-              case None    =>
-                field.defaultValue.orElse(if (field.tpe.isNonNull) None else Some(Value.NullValue)) match {
-                  case Some(v) => coerce(v, field.tpe, at, s"$path.${field.name}")
-                  case None    =>
-                    error(PlanErrorKind.InvalidValue, s"$path requires field '${field.name}'", at)
-                    None
-                }
-            }
-          }
-          if (fields.contains(None)) None
-          else
-            Some(Value.ObjectValue(tpe.fields.zip(fields).collect { case (field, Some(v)) =>
-              field.name -> v
-            }))
-        case other                       =>
-          error(PlanErrorKind.InvalidValue, s"$path is input object '${tpe.name}', but got $other", at)
-          None
       }
 
     private def isLeaf(name: String): Boolean =

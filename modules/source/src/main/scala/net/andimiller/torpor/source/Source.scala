@@ -1,44 +1,43 @@
 package net.andimiller.torpor.source
 
-import cats.{Applicative, Functor}
+import cats.Functor
 import cats.data.NonEmptyList
-import cats.syntax.all._
-import io.circe.{Decoder, Encoder, Json, parser}
-import net.andimiller.torpor.core.{Argument, Arguments, FieldCoordinate, InvalidInputException, Resolver, Sdl, Step}
+import cats.syntax.all.*
+import io.circe.{Decoder, Encoder, Json}
+import net.andimiller.torpor.core.{Argument, FieldCoordinate, InvalidInputException, Step, Resolver, Sdl, Value}
 
-/** A source: an SDL fragment plus the resolvers that serve it.
-  *
-  * Its type keeps what the resolvers erase. `Required` lists the fields its SDL needs resolved, as the `schema` macro
-  * read them. `Facts` records, for each resolver, the field it serves, which GraphQL type it produces as which Scala
-  * type, and which Scala type a keyed field decodes its parent as. `Torpor[F](…)` reads both to check, when the code
-  * compiles, that every source resolves exactly its required fields, and that every keyed field can decode what each
-  * producer of its parent type produces.
-  *
-  * {{{
-  * Source[IO]("universe", universe)(
-  *   resolver.field[IO](universe.Character.corporation).key(…).batch(…),
-  *   resolver.optionalField[IO](universe.Corporation.alliance).key(…).batch(…)
-  * )
-  * }}}
+/** What the type of a resolver records, for the macro that composes sources. */
+sealed trait Fact
+
+/** The resolver for `Parent.Field` returns the SDL type `G` as the Scala type `B`. */
+sealed abstract class Produces[G <: String, B, Parent <: String, Field <: String] extends Fact
+
+/** The resolver for `Parent.Field` reads its parent, a value of the SDL type `Parent`, as the Scala type `P`. */
+sealed abstract class Consumes[P, Parent <: String, Field <: String] extends Fact
+
+/** One resolver. No `Encoder` and no `Decoder` for the result or the parent. `make` takes the function that reads the
+  * arguments of the field, which the fragment of the source has.
   */
-final class Source[F[_], Id <: String, Required <: Tuple, Facts <: Tuple] private (
-    val id: Id,
-    val sdl: String,
-    private[source] val entries: List[(FieldCoordinate, Resolver[F])]
-) {
+final class FieldResolver[F[_], Facts <: Tuple](
+    val field: FieldCoordinate,
+    val make: (List[Argument] => Any) => Resolver[F]
+)
 
-  /** The resolvers that serve this source, as one argument list, given once. Anything that is not a resolver from the
-    * `resolver` DSL does not compile.
-    */
-  def apply[Rs <: Matchable](resolvers: Rs)(using
-      Facts =:= EmptyTuple
-  ): Source[F, Id, Required, Source.FactsOf[Rs]] =
-    new Source(id, sdl, Source.entries(resolvers))
+/** A fragment and the resolvers for the fields that it must resolve. `S` is the type of the fragment, which has its SDL
+  * and its bindings: the macro that composes sources reads both from it.
+  */
+final class Source[F[_], Id <: String, S <: Sdl[?], Facts <: Tuple](
+    val id: String,
+    private[torpor] val fragment: S,
+    val entries: List[(FieldCoordinate, Resolver[F])]
+) {
+  val sdl: String = fragment.text
+
+  def apply[Rs <: Matchable](resolvers: Rs)(using Facts =:= EmptyTuple): Source[F, Id, S, Source.FactsOf[Rs]] =
+    new Source(id, fragment, Source.entries[F](fragment, resolvers))
 }
 
 object Source {
-
-  /** The facts of one resolver, or of a tuple of them, flattened into one tuple. */
   type FactsOf[Rs] <: Tuple = Rs match {
     case FieldResolver[?, facts] => facts
     case EmptyTuple              => EmptyTuple
@@ -48,314 +47,106 @@ object Source {
   def apply[F[_]]: Start[F] = new Start[F]
 
   final class Start[F[_]] {
-
-    /** A source with no resolvers yet; apply it to its resolvers. One whose SDL only defines types needs none. */
-    def apply[Id <: String & Singleton, Required <: Tuple](
-        id: Id,
-        sdl: Sdl[Required]
-    ): Source[F, Id, Required, EmptyTuple] =
-      new Source(id, sdl.text, Nil)
+    def apply[Id <: String & Singleton, S <: Sdl[?]](id: Id, sdl: S): Source[F, Id, S, EmptyTuple] =
+      new Source(id, sdl, Nil)
   }
 
-  private def entries[F[_]](resolvers: Matchable): List[(FieldCoordinate, Resolver[F])] = resolvers match {
-    case resolver: FieldResolver[F, ?] @unchecked => List(resolver.entry)
-    case tuple: Tuple                             =>
-      tuple.productIterator.toList.flatMap(element => entries[F](element.asInstanceOf[Matchable]))
-    case other                                    => throw new IllegalArgumentException(s"not a resolver: $other")
+  /** The fragment reads the arguments of each field that the source resolves. A value that a binding refuses is bad
+    * input for that field.
+    */
+  private def entries[F[_]](fragment: Sdl[?], resolvers: Matchable): List[(FieldCoordinate, Resolver[F])] =
+    resolvers match {
+      case resolver: FieldResolver[F, ?] @unchecked =>
+        val read = (written: List[Argument]) =>
+          fragment.readArguments(resolver.field, written) match {
+            case Right(arguments) => arguments
+            case Left(why)        =>
+              throw new InvalidInputException(s"cannot read the arguments of ${resolver.field.render}: $why")
+          }
+        List(resolver.field -> resolver.make(read))
+      case tuple: Tuple                             =>
+        tuple.productIterator.toList.flatMap(e => entries[F](fragment, e.asInstanceOf[Matchable]))
+      case other                                    => throw new IllegalArgumentException(s"not a resolver: $other")
+    }
+
+  def all[F[_]](sources: Matchable): List[Source[F, ?, ?, ?]] = sources match {
+    case source: Source[F, ?, ?, ?] @unchecked => List(source)
+    case tuple: Tuple                          => tuple.productIterator.toList.flatMap(e => all[F](e.asInstanceOf[Matchable]))
+    case other                                 => throw new IllegalArgumentException(s"not a source: $other")
   }
 }
 
-/** A type-level fact about one resolver. Phantom: never instantiated. */
-sealed trait Fact
-
-/** The resolver at `Parent.Field` produces values of GraphQL type `G`, as Scala type `B`. `B` is the resolver's own
-  * result type, so it may still be wrapped in `Option` or `List`; the check unwraps it.
-  */
-sealed abstract class Produces[G <: String, B, Parent <: String, Field <: String] extends Fact
-
-/** The keyed resolver at `Parent.Field` decodes each parent, a value of GraphQL type `Parent`, as Scala type `P`. */
-sealed abstract class Consumes[P, Parent <: String, Field <: String] extends Fact
-
-/** One resolver, erased to JSON for the executor, plus the facts it contributes to its source's type. */
-final class FieldResolver[F[_], Facts <: Tuple] private (private[source] val entry: (FieldCoordinate, Resolver[F]))
-
-object FieldResolver {
-  // inline methods cannot call a private constructor, so they come through here
-  private[source] def apply[F[_], Facts <: Tuple](entry: (FieldCoordinate, Resolver[F])): FieldResolver[F, Facts] =
-    new FieldResolver(entry)
-}
-
-// wiring code imports `source.*`; these are what it declares and reads
-export net.andimiller.torpor.core.{Arguments, Scalar}
-
-/** Resolvers take coordinates from the schema macro (`schema"""…"""`), whose types carry each field's parent, name,
-  * arguments and GraphQL return type.
-  */
 object resolver {
 
-  /** Union and interface members have to say which type they are. `base` is the encoder the value would otherwise use;
-    * the result carries `__typename` for the planner's fragments to select on.
-    *
-    * {{{
-    * given Encoder[Expression] = resolver.tagged(deriveEncoder[Expression]) {
-    *   case _: And  => "And"
-    *   case _: Leaf => "Leaf"
-    * }
-    * }}}
-    */
-  def tagged[V](base: Encoder[V])(tag: V => String): Encoder[V] =
-    Encoder.instance(value => base(value).mapObject(_.add("__typename", Json.fromString(tag(value)))))
-
-  /** A root field. The lambda's `args` is typed from the SDL's arguments: `resolver.root[IO](sdl.Query.character) {
-    * args => args.id … }`; `.args[A]` decodes them as `A` instead.
-    */
   def root[F[_]]: RootStart[F] = new RootStart[F]
 
   final class RootStart[F[_]] {
-    def apply[T <: String, N <: String, A, R <: String](
-        coordinate: FieldCoordinate.Of[T, N, A, R]
-    ): Root[F, T, N, A, R] =
-      new Root(coordinate)
+    def apply[T <: String, N <: String, A, R <: String](c: FieldCoordinate.Of[T, N, A, R]): Root[F, T, N, A, R] =
+      new Root(c)
   }
 
-  final class Root[F[_], T <: String, N <: String, A, R <: String](coordinate: FieldCoordinate) {
-    inline def apply[B](run: A => F[B])(using
-        functor: Functor[F],
-        encoder: Encoder[B]
-    ): FieldResolver[F, Produces[R, B, T, N] *: EmptyTuple] =
-      FieldResolver(rootEntry[F, A, B](coordinate, run)(using functor, Arguments.decoder[A], encoder))
-
-    /** Decode the arguments as `A2` instead, such as a case class with domain types the SDL cannot express. */
-    def args[A2]: Root.Decoding[F, T, N, A2, R] = new Root.Decoding(coordinate)
-  }
-
-  object Root {
-    final class Decoding[F[_], T <: String, N <: String, A, R <: String](coordinate: FieldCoordinate) {
-      def apply[B](run: A => F[B])(using
-          Functor[F],
-          Decoder[A],
-          Encoder[B]
-      ): FieldResolver[F, Produces[R, B, T, N] *: EmptyTuple] =
-        FieldResolver(rootEntry[F, A, B](coordinate, run))
-    }
-  }
-
-  /** A root field that may park the run. The handle is encoded into the snapshot and decoded back on resume; the
-    * webhook payload stays raw JSON, because it arrives from outside.
-    */
-  def suspending[F[_]]: SuspendingStart[F] = new SuspendingStart[F]
-
-  final class SuspendingStart[F[_]] {
-    def apply[T <: String, N <: String, A, R <: String](
-        coordinate: FieldCoordinate.Of[T, N, A, R]
-    ): Suspending[F, T, N, A, R] =
-      new Suspending(coordinate)
-  }
-
-  final class Suspending[F[_], T <: String, N <: String, A, R <: String](coordinate: FieldCoordinate) {
-    inline def apply[H, B](start: A => F[Step[B, H]])(resume: (H, Json) => F[Step[B, H]])(using
-        functor: Functor[F],
-        encodeHandle: Encoder[H],
-        decodeHandle: Decoder[H],
-        encoder: Encoder[B]
-    ): FieldResolver[F, Produces[R, B, T, N] *: EmptyTuple] =
-      FieldResolver(
-        suspendingEntry[F, A, H, B](coordinate, start, resume)(using
-          functor,
-          Arguments.decoder[A],
-          encodeHandle,
-          decodeHandle,
-          encoder
-        )
-      )
+  final class Root[F[_], T <: String, N <: String, A, R <: String](c: FieldCoordinate) {
+    def apply[B](run: A => F[B])(using Functor[F]): FieldResolver[F, Produces[R, B, T, N] *: EmptyTuple] =
+      new FieldResolver(c, read => Resolver.Root(arguments => run(read(arguments).asInstanceOf[A]).map(b => b: Any)))
   }
 
   def field[F[_]]: FieldStart[F] = new FieldStart[F]
 
   final class FieldStart[F[_]] {
-    def apply[T <: String, N <: String, A, R <: String](
-        coordinate: FieldCoordinate.Of[T, N, A, R]
-    ): Field[F, T, N, A, R] =
-      new Field(coordinate)
+    def apply[T <: String, N <: String, A, R <: String](c: FieldCoordinate.Of[T, N, A, R]): Field[F, T, N, A, R] =
+      new Field(c)
   }
 
-  final class Field[F[_], T <: String, N <: String, A, R <: String](coordinate: FieldCoordinate) {
-    def key[P, K](extract: P => K): KeyedField[F, T, N, A, R, P, K] = new KeyedField(coordinate, extract)
+  final class Field[F[_], T <: String, N <: String, A, R <: String](c: FieldCoordinate) {
+    def key[P, K](extract: P => K): Keyed[F, T, N, A, R, P, K]                 = new Keyed(c, (p: P) => Some(extract(p)))
+    def optionalKey[P, K](extract: P => Option[K]): Keyed[F, T, N, A, R, P, K] = new Keyed(c, extract)
   }
 
-  /** A keyed field both consumes its parent and produces its own values, which are the next level's parents.
-    *
-    * The batch signature is `NonEmptyList[K] => F[Map[K, V]]`: there is deliberately no single-key overload, because
-    * its absence is what makes N+1 impossible to write by accident.
-    */
-  final class KeyedField[F[_], T <: String, N <: String, A, R <: String, P, K](
-      coordinate: FieldCoordinate,
-      extract: P => K
-  ) {
-
-    /** The batch receives the field's arguments once, plus the keys of every parent in the node, so a paginated field
-      * makes one call for `cohorts(first: 2)` rather than one per workspace.
-      */
-    inline def batch[V](run: (A, NonEmptyList[K]) => F[Map[K, V]])(using
-        Applicative[F],
-        Decoder[P],
-        Encoder[K],
-        Decoder[K],
-        Encoder[V]
+  final class Keyed[F[_], T <: String, N <: String, A, R <: String, P, K](c: FieldCoordinate, extract: P => Option[K]) {
+    def batch[V](run: (A, NonEmptyList[K]) => F[Map[K, V]])(using
+        Functor[F]
     ): FieldResolver[F, (Consumes[P, T, N], Produces[R, V, T, N])] =
-      FieldResolver(
-        keyedEntry[F, A, P, K, V](coordinate, extract, run)(using
-          summon[Applicative[F]],
-          Arguments.decoder[A],
-          summon[Decoder[P]],
-          summon[Encoder[K]],
-          summon[Decoder[K]],
-          summon[Encoder[V]]
-        )
+      new FieldResolver(
+        c,
+        read =>
+          Resolver.Batch(
+            key = parent => extract(parent.asInstanceOf[P]),
+            batch = (arguments, keys) =>
+              run(read(arguments).asInstanceOf[A], keys.asInstanceOf[NonEmptyList[K]])
+                .map(_.asInstanceOf[Map[Any, Any]])
+          )
       )
   }
 
-  /** A keyed field whose key may be absent (a nullable foreign key). Absent keys are never sent to `batch`; they
-    * resolve to `null`, which is what "no value" means for a nullable field, and is not an error.
-    */
-  def optionalField[F[_]]: OptionalFieldStart[F] = new OptionalFieldStart[F]
+  def suspending[F[_]]: SuspendingStart[F] = new SuspendingStart[F]
 
-  final class OptionalFieldStart[F[_]] {
-    def apply[T <: String, N <: String, A, R <: String](
-        coordinate: FieldCoordinate.Of[T, N, A, R]
-    ): OptionalField[F, T, N, A, R] =
-      new OptionalField(coordinate)
+  final class SuspendingStart[F[_]] {
+    def apply[T <: String, N <: String, A, R <: String](c: FieldCoordinate.Of[T, N, A, R]): Suspending[F, T, N, A, R] =
+      new Suspending(c)
   }
 
-  final class OptionalField[F[_], T <: String, N <: String, A, R <: String](coordinate: FieldCoordinate) {
-    def key[P, K](extract: P => Option[K]): OptionalKeyedField[F, T, N, A, R, P, K] =
-      new OptionalKeyedField(coordinate, extract)
-  }
-
-  final class OptionalKeyedField[F[_], T <: String, N <: String, A, R <: String, P, K](
-      coordinate: FieldCoordinate,
-      extract: P => Option[K]
-  ) {
-    inline def batch[V](run: (A, NonEmptyList[K]) => F[Map[K, V]])(using
-        Applicative[F],
-        Decoder[P],
-        Encoder[K],
-        Decoder[K],
-        Encoder[V]
-    ): FieldResolver[F, (Consumes[P, T, N], Produces[R, V, T, N])] =
-      FieldResolver(
-        optionalKeyedEntry[F, A, P, K, V](coordinate, extract, run)(using
-          summon[Applicative[F]],
-          Arguments.decoder[A],
-          summon[Decoder[P]],
-          summon[Encoder[K]],
-          summon[Decoder[K]],
-          summon[Encoder[V]]
-        )
+  final class Suspending[F[_], T <: String, N <: String, A, R <: String](c: FieldCoordinate) {
+    def apply[H, B](start: A => F[Step[B, H]])(resume: (H, Json) => F[Step[B, H]])(using
+        functor: Functor[F],
+        encoder: Encoder[H],
+        decoder: Decoder[H]
+    ): FieldResolver[F, Produces[R, B, T, N] *: EmptyTuple] = {
+      def erased(step: F[Step[B, H]]): F[Step[Any, Json]] = step.map {
+        case Step.Complete(value) => Step.Complete(value)
+        case Step.Suspend(handle) => Step.Suspend(encoder(handle))
+      }
+      new FieldResolver(
+        c,
+        read =>
+          Resolver.Suspending(
+            start = arguments => erased(start(read(arguments).asInstanceOf[A])),
+            resume = (handle, payload) =>
+              decoder.decodeJson(handle) match {
+                case Left(error)    => throw new InvalidInputException(s"cannot decode handle for ${c.render}: $error")
+                case Right(decoded) => erased(resume(decoded, payload))
+              }
+          )
       )
+    }
   }
-
-  // the erased resolvers the executor runs
-
-  /** Not a valid JSON key encoding, so it cannot collide with a real key: encoded keys start with a JSON token. */
-  private val AbsentKey = "\u0000absent"
-
-  private def argumentsJson(arguments: List[Argument]): Json =
-    Json.obj(arguments.map(a => a.name -> a.value.toJson): _*)
-
-  private def rootEntry[F[_]: Functor, A: Decoder, B: Encoder](
-      coordinate: FieldCoordinate,
-      run: A => F[B]
-  ): (FieldCoordinate, Resolver[F])                          =
-    coordinate -> Resolver.Root { arguments =>
-      Decoder[A].decodeJson(argumentsJson(arguments)) match {
-        case Left(error)    => throw new InvalidInputException(s"cannot decode arguments for ${coordinate.render}: $error")
-        case Right(decoded) => run(decoded).map(Encoder[B].apply)
-      }
-    }
-
-  private def suspendingEntry[F[_]: Functor, A: Decoder, H: Encoder: Decoder, B: Encoder](
-      coordinate: FieldCoordinate,
-      start: A => F[Step[B, H]],
-      resume: (H, Json) => F[Step[B, H]]
-  ): (FieldCoordinate, Resolver[F]) = {
-    def encoded(step: F[Step[B, H]]): F[Step[Json, Json]] = step.map {
-      case Step.Complete(value) => Step.Complete(Encoder[B].apply(value))
-      case Step.Suspend(handle) => Step.Suspend(Encoder[H].apply(handle))
-    }
-
-    coordinate -> Resolver.Suspending(
-      start = arguments =>
-        Decoder[A].decodeJson(argumentsJson(arguments)) match {
-          case Left(error)    =>
-            throw new InvalidInputException(s"cannot decode arguments for ${coordinate.render}: $error")
-          case Right(decoded) => encoded(start(decoded))
-        },
-      resume = (handle, payload) =>
-        parser.parse(handle.noSpaces).flatMap(Decoder[H].decodeJson) match {
-          case Left(error)    => throw new InvalidInputException(s"cannot decode handle for ${coordinate.render}: $error")
-          case Right(decoded) => encoded(resume(decoded, payload))
-        }
-    )
-  }
-
-  private def keyedEntry[F[_]: Applicative, A: Decoder, P: Decoder, K: Encoder: Decoder, V: Encoder](
-      coordinate: FieldCoordinate,
-      extract: P => K,
-      run: (A, NonEmptyList[K]) => F[Map[K, V]]
-  ): (FieldCoordinate, Resolver[F]) =
-    coordinate -> Resolver.Batch(
-      key = value =>
-        Decoder[P].decodeJson(value) match {
-          case Left(error) => Left(s"cannot decode parent value for ${coordinate.render}: $error")
-          case Right(p)    => Right(keyString(extract(p)))
-        },
-      batch = (arguments, keys) =>
-        run(decodeArguments[A](coordinate, arguments), keys.map(decodeKey[K](coordinate, _)))
-          .map(_.map { case (k, v) => keyString(k) -> Encoder[V].apply(v) })
-    )
-
-  private def optionalKeyedEntry[F[_]: Applicative, A: Decoder, P: Decoder, K: Encoder: Decoder, V: Encoder](
-      coordinate: FieldCoordinate,
-      extract: P => Option[K],
-      run: (A, NonEmptyList[K]) => F[Map[K, V]]
-  ): (FieldCoordinate, Resolver[F]) =
-    coordinate -> Resolver.Batch(
-      key = value =>
-        Decoder[P].decodeJson(value) match {
-          case Left(error) => Left(s"cannot decode parent value for ${coordinate.render}: $error")
-          case Right(p)    => Right(extract(p).fold(AbsentKey)(keyString(_)))
-        },
-      batch = (arguments, keys) => {
-        val decoded = decodeArguments[A](coordinate, arguments)
-        val present = keys.toList.filterNot(_ == AbsentKey).distinct
-        NonEmptyList.fromList(present) match {
-          case None      => Applicative[F].pure(Map(AbsentKey -> Json.Null))
-          case Some(nel) =>
-            run(decoded, nel.map(decodeKey[K](coordinate, _)))
-              .map(results =>
-                results.map { case (k, v) => keyString(k) -> Encoder[V].apply(v) } + (AbsentKey -> Json.Null)
-              )
-        }
-      }
-    )
-
-  private def decodeArguments[A: Decoder](
-      coordinate: FieldCoordinate,
-      arguments: List[Argument]
-  ): A =
-    Decoder[A].decodeJson(argumentsJson(arguments)) match {
-      case Left(error)    =>
-        throw new InvalidInputException(s"cannot decode arguments for ${coordinate.render}: $error")
-      case Right(decoded) => decoded
-    }
-
-  private def keyString[K: Encoder](key: K): String = Encoder[K].apply(key).noSpaces
-
-  private def decodeKey[K: Decoder](coordinate: FieldCoordinate, encoded: String): K =
-    parser
-      .parse(encoded)
-      .toOption
-      .flatMap(Decoder[K].decodeJson(_).toOption)
-      .getOrElse(throw new InvalidInputException(s"cannot decode batch key '$encoded' for ${coordinate.render}"))
 }
