@@ -27,15 +27,15 @@ extend type SolarSystem { constellation: Constellation! }
 extend type Constellation { region: Region! }
 ```
 
-Each source's SDL is a `schema"""…"""` literal, so it is parsed and validated when this file compiles; the resolvers
-take their coordinates from the same value (`characters.Query.character`), and the text goes straight into
-`Source[IO]("characters", characters)(…)`. Merged at startup, the whole schema is also what a golden test would compare.
+Each source's SDL is a `schema.binds(idAsLong).definition("""…""")` literal, so the compiler parses and validates it. `idAsLong` is a binding: ESI ids are numbers, so each fragment reads its `ID` arguments as a `Long`. The resolvers take their
+fields from the same value (`characters.Query.character`), and their arguments have the types that the SDL gives them.
+A golden test writes the merged schema to `src/test/resources/schema.graphqls`.
 
-Each source's type records which fields its SDL needs resolved and what its resolvers produce and decode, so
-`Torpor[IO](charactersSource, universeSource, routesSource)` checks two things when it compiles. Every source resolves exactly
-the fields it must: commenting out the `Corporation.alliance` resolver is a compile error. And the sources link:
-`Character.corporation` decodes each character as `EsiCharacter` to read `corporationId`, so a `characters` source
-producing a type without that field does not compile.
+`Torpor[IO]((universeSource, charactersSource, routesSource))` composes the sources when it compiles, so the service
+checks nothing when it starts. Each source must resolve exactly the fields that its SDL needs: without the
+`Corporation.alliance` resolver, the code does not compile. The sources must also fit together: `Character.corporation`
+reads each character as `EsiCharacter`, the class that `characters` returns, and it gets that value, not its JSON. If
+`characters` returned a class with no `corporationId`, the code would not compile. No class here has a codec.
 
 Three sources: `characters` owns `Character` and the root lookup; `routes` owns the route lookup and the two types it
 returns; `universe` owns everything that hydrates them — `corporation`, `alliance`, `SolarSystem.constellation`,
@@ -43,8 +43,8 @@ returns; `universe` owns everything that hydrates them — `corporation`, `allia
 declared by `extend type` in another source needs its own node, so `extend` is what makes hydration lazy. `{ character(id:
 1) { name } }` never calls the corporations endpoint.
 
-`corporationId`, `allianceId`, `constellationId` and `regionId` are carrier fields: they travel in the JSON between
-nodes and never appear in the SDL. A corporation with no alliance returns `null`, not an error, and so does a route ESI
+`corporationId`, `allianceId`, `constellationId` and `regionId` are carrier fields: they travel in the Scala values
+between nodes and never appear in the SDL. A corporation with no alliance returns `null`, not an error, and so does a route ESI
 does not know.
 
 ## ESI calls

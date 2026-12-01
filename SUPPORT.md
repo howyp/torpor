@@ -1,131 +1,170 @@
 # Supported
 
-What works today, per milestone. Anything not listed fails with an error naming the feature; the
-goal is that nothing half-works silently.
+This file tells what Torpor does, feature by feature. A feature that is not in this file fails with an error that names it. Nothing works in part without an error.
 
-## M0 — in progress
+## When each check runs
 
-| Feature | State |
-|---|---|
-| Parse SDL (`sangria-parser`, pinned 4.x) | yes |
-| Merge fragments: one owner per type, `extend` from other sources | yes |
-| Root types: `extend type Query` synthesized; explicit `schema { ... }` supported | yes |
-| Field collision detection with both origins | yes |
-| Position info (`source:line:column`) on every merge error | yes |
-| All merge errors reported in one pass, not just the first | yes |
-| Reject client queries or custom directive definitions passed as SDL | yes |
-| Parse executable documents (operations, fragments, values) | yes |
-| Select an operation by name; require a name when several exist | yes |
-| Query validation: the subset below | yes |
-| Field type reference checks (unknown field types) | partially: reported when a selection reaches them |
-| Custom directives | no |
-| Plan ADT (serialisable) and planner: fields → nodes, key-flow edges, levels | yes |
-| Executor: one batch call per node per level, keys deduped | yes |
-| Errors as values: `UPSTREAM_UNAVAILABLE`, `MISSING_KEY`, `INVALID_PARENT_VALUE`, `INVALID_INPUT` | yes |
-| Response assembly keyed by alias, partial data preserved | yes |
-| Resolver DSL: `root` (typed args + result) and keyed `field(...).key(...).batch(...)` | yes |
-| Arguments on keyed fields: typed from the SDL, passed to the batch, substituted variables and SDL defaults | yes |
-| Union/interface planning: `... on T`, named fragments, `__typename` anywhere | yes; a resolver supplies a member's `__typename` (`resolver.tagged` helps) |
-| Null bubbling (non-null field resolving to null) | yes: the nearest nullable ancestor is nulled, the error keeps the original path |
-| Input coercion and defaults for literals and variables (built-in scalars, enums, input objects) | yes; custom scalar input follows the `Scalar` binding's `Decoder` |
-| Hooks: per-node span/timing, slow-query log, per-batch authorization, global error mapper | yes (`Hooks[F]`, `Torpor.withHooks`) |
-| `torpor-testkit` (`assertBatched`) | no: call-count assertions live in `ExecutorSuite` for now |
-| `maxDepth` / `maxFields` as plan phases | yes |
-| SDL↔resolver coverage check at startup (missing and unexpected resolvers) | yes |
-| HTTP: `POST /graphql`, JSON body, variables, `operationName`, GraphQL errors as 200s | yes |
+Torpor checks everything that depends only on your SDL and your resolvers when your code compiles. It checks a request when the request arrives.
 
-### Validation subset
+| When | What is checked |
+| --- | --- |
+| A fragment compiles | The SDL of the fragment parses. It has no query, no directive definition, and no directive that Torpor does not support. |
+| `Torpor[F]((…))` compiles | The fragments merge. The merged SDL is a valid schema. Each field that needs a resolver has one resolver. Each result fits its SDL type. Each key function reads a class that the parent returns. |
+| A request arrives | The query is valid for the schema. The variables and arguments have the correct types. The plan is inside the limits. |
+| A run resumes | The snapshot was made by the same schema. No other resume has the run. |
 
-Implemented (spec section in brackets):
-
-- [5.1.1] executable definitions only in a query document
-- [5.2.1.1] operation name uniqueness; [5.2.2.1] lone anonymous operation
-- [5.3.1] field selections (field exists on the parent type, `__typename`, unions)
-- [5.3.2] field selection merging: same response key must be the same field with the same arguments
-- [5.3.3] leaf field selections (no selection set on leaves, required on composites)
-- [5.4.1] argument names; [5.4.2] argument uniqueness; [5.4.2.1] required arguments (honours defaults)
-- [5.5.1.1] fragment name uniqueness; [5.5.1.2] fragment type existence, spread target defined
-- [5.5.2.1] fragment spread cycles
-- [5.7.1] directive names; [5.7.2] directive locations; [5.7.3] uniqueness per location
-- [5.8.1] variable uniqueness; [5.8.2] variables are input types; [5.8.3] all variable uses defined (through fragments)
-- operation type exists for the operation kind
-
-Not implemented, and therefore rejected or deferred (see "Scoping discipline" in the notes):
-
-- [5.6.1] the full spec coercion table: built-in scalars, enums and input objects are coerced in the planner; a custom scalar's values pass through to its decoder
-- [5.8.5] variable usages allowed: a variable's declared type is not compared with the argument's type
-- [5.3.2] cross-fragment merging and return-type compatibility (the planner rejects conflicting response keys where type conditions overlap)
-- [5.5.1.1] possible fragment spreads are checked by the planner at execution time, not by validation
-- [5.5.1.3] unused fragments, [5.8.4] unused variables (harmless; not rejected)
-- introspection (`__schema`, `__type` in a normal query), `@defer`, `@stream`, subscriptions: rejected with `unsupported`
-- custom directives: rejected at SDL merge time
-
-### Executor
-
-- One node = one batch call. Keys are extracted from the parent value, deduped, and sent once; a missing result becomes a
-  `MISSING_KEY` error at that response path with `null` data.
-- A resolver that raises becomes `UPSTREAM_UNAVAILABLE` errors at every position it served: partial data survives and
-  hedgehogs' fail-fast visitor is never triggered (invariant 1). There is a test for exactly this.
-- Error paths are absolute response paths: response keys (aliases) plus list indices.
-- Node results are keyed by path, which is how assembly finds each child value; execution and assembly share the same
-  deterministic walk, so they cannot disagree.
-- Fields are answered inline only when they came from the type definition; anything from `extend type` is a node. Keys
-  come from the enclosing parent value, not from the parent's data for that field.
-
-### Planner
-
-- Field ownership comes from the merged schema: a field declared by `extend type` gets its own node; a field declared in
-  the type definition is read inline off the value the parent node produced. Root fields always get a node.
-- Variables are substituted before planning, so the plan only holds literals; values are coerced against the schema
-  (see above) and SDL defaults are filled in.
-- Fragments are expanded and merged by response key before a selection set is used anywhere, so batch grouping does not
-  depend on query text.
-- `@skip`/`@include` are evaluated at plan time; a non-boolean `if` is an error.
-- Type conditions select fragments by the value's `__typename`; a selection carries the concrete types it applies to,
-  so a batch only sees keys of members whose fragment selects it.
-- Mutation root fields are planned as independent nodes; serial execution is the executor's job.
-- Two aliases of the same field plan two nodes: node sharing across response keys is not implemented (duplicate call,
-  never a wrong answer).
-
-### M0 exit criteria
-
-All three from `pitch.md` are met and tested:
-
-- pet shop `pets` + `owners` runs with 2 backend calls (`ExecutorSuite`; 3 pets, 2 owners, keys deduped)
-- conformance subset green (`ValidationSuite`, 58 fixtures)
-- an unserved SDL field fails startup with the field named (`LimitsAndCoverageSuite`)
-
-## M1 — durable runs (in progress)
+## The schema
 
 | Feature | State |
-|---|---|
-| `SuspendableDagVisitor` behind `Durable`, `Step.suspend`/`Step.complete` resolver DSL | yes |
-| Snapshot codecs: plan + hedgehogs `DagSnapshot` + node results, versioned | yes |
-| `SnapshotStore` compare-and-swap: `create`/`load`/`replace(expected)`/`delete(expected)` | yes, in memory |
-| Resume claims the run with a CAS *before* executing (exactly one writer per run) | yes |
-| Schema fingerprint (from the merged model, not source text) stored and checked on resume | yes |
-| Surives a restart: fresh store + fresh `IORuntime` from the encoded snapshot | yes, tested |
-| Postgres `SnapshotStore` with skunk (`UPDATE ... WHERE revision = ?`) | yes, compiled but not integration-tested here (no Postgres in this environment); DDL in `torpor-snapshot.sql` |
-| `RunResult.Failed` backstop in hedgehogs | not needed: `NodeRuntime.run` and `Durable.attemptResume` catch synchronous throws and raised errors at the node boundary and convert them to field errors, so hedgehogs' fail-fast segment is never reached. Kept on the hedgehogs backlog as defence against defects in its own bookkeeping. |
-| Keyed (batch) fields that suspend | no: only root fields may suspend |
-| Principal/claims in the snapshot, TTL'd resume tokens, auth at resume | no (M2) |
-| Incremental-delivery wire format for suspension | no (M2) |
+| --- | --- |
+| One fragment for each source, in `schema.definition("""…""")` | yes |
+| `extend type` across sources, for objects, interfaces, unions, enums and input objects | yes |
+| Root types: `Query` and `Mutation` made from extensions; an explicit `schema { … }` block | yes |
+| One source owns a type. A second definition is an error with both positions. | yes |
+| A field declared two times is an error with both positions | yes |
+| Each merge error has `source:line:column`. One run reports all errors. | yes |
+| The type-system rules of the specification | yes: Sangria applies them, and Torpor adds the four that Sangria does not have |
+| `@deprecated` and `@specifiedBy` in SDL | yes |
+| Other directives in SDL, and directive definitions | no: a schema error with the position |
+| Descriptions | yes: in introspection and in the golden file |
+| Subscriptions root | no |
 
-## M2 — incremental delivery (in progress)
+The four rules that Torpor adds:
+
+- An object or an interface declares each field of an interface that it implements.
+- An object declares each interface that its interface implements.
+- Each operation has a different root type.
+- No type has the name of a built-in scalar.
+
+## Fragments as types
 
 | Feature | State |
-|---|---|
-| `torpor-explain`: mermaid plan + per-level call report | yes |
-| Incremental-delivery wire format (`hasNext`/`pending`/`incremental`) for suspended runs | no |
-| SSE endpoint, resume-over-reconnect by token | no |
-| `@defer` in queries | no |
+| --- | --- |
+| Each field is a typed value, such as `pets.Query.pets`. A field that the SDL does not declare does not compile. | yes |
+| The arguments of a field as a type: `val field = pets.Query.pets; field.Args` | yes |
+| A nullable argument is an `Option`. A non-null argument with a default is not. | yes |
+| Each input object and enum of the fragment as a named type, such as `pets.Paging` | yes |
+| An enum as a union of string literals | yes |
+| `Binding.scalar`: a custom scalar, an enum or `ID` as a Scala type, with the circe codec of that type | yes |
+| `Binding.enumeration`: an enum as a Scala enum, with no codec. The macro checks the cases against the SDL values. | yes |
+| `Binding.input`: an input object as a Scala type, with its circe `Decoder` | yes |
+| `Binding.result`: a Scala type that a result field of a built-in scalar can have, with its circe `Encoder`. One scalar can have more than one. | yes |
+| `Bindings(…)`: the bindings of an application as one value, which each fragment takes with `schema.binds(bindings)` | yes |
+| A fragment can take a binding for a type that it does not declare | yes |
+| Two sources that bind one SDL type to different Scala types | no: a compile error that names both sources |
+| Two sources with two binding values for one SDL type, of the same Scala type | no: refused when the server is made, because the compiler cannot compare their codecs |
+| A fragment that uses another fragment, with `schema.uses(other)`, reads its enums and input objects as types. It does not get its bindings. | yes |
+| An input object that refers to itself | the part that repeats is circe `Json`, unless the input object has a binding |
+| A custom scalar with no binding | no: a compile error. For JSON as it is, bind it to `io.circe.Json`. |
+| An argument of a scalar with no binding in the fragment, or of a type that the fragment does not know, in a field that the fragment must resolve | no: a compile error that names the type and says what to give |
+| The same, in a field that the fragment only declares | a type that cannot be read; a resolver that takes it does not compile |
 
-## Known v1 limitations
+## Sources and composition
 
-- An input object or argument of a custom scalar decodes with the `Decoder` of the Scala type its `Scalar` binding names; an `ID` argument is a `String` by default, or whatever `Scalar["ID", …]` says, so an integer literal and a string literal need a matching decoder.
-- A union or interface member's `__typename` comes from the value the resolver produced; harnesses that do not add it must use `resolver.tagged` or return JSON with `__typename` set.
+| Feature | State |
+| --- | --- |
+| `resolver.root`: a root field, with its arguments | yes |
+| `resolver.field(…).key(…).batch(…)`: an extension field, with a batch of keys and its arguments | yes |
+| `optionalKey`: a parent that can have no key | yes |
+| `resolver.suspending`: a root field that can stop the run | yes |
+| A result is a Scala value with no codec. Torpor reads the members that the SDL declares. | yes |
+| A member that the SDL does not declare, for use as a key | yes |
+| A result field of a built-in scalar is its own Scala type: `Int`, `Double`, `String` or `Boolean`. `Short`, `Byte` and `Float` are also accepted. | yes |
+| A domain type for a built-in scalar, with a `Binding.result` | yes |
+| A domain type for a built-in scalar with no `Binding.result`, or a `Long` for an `Int` | no: a compile error that says which binding to give |
+| A result field of an enum with no binding is one of its values as a string literal | yes: a `String` is a compile error |
+| One class for more than one SDL type, such as `Connection[Pet]` and `Connection[Owner]` | yes |
+| A union or an interface: Torpor tells the member from the class of the value | yes |
+| A Scala union type as a result, such as `Cat \| Dog` | yes |
+| `Member`: names the member when the class does not show it. The composition takes it after the sources. | yes |
+| A `Member` that names a type that is not in the union, or that no result uses | no: a compile error |
+| A result field of a bound scalar or enum must be the bound Scala type, and the binding writes it | yes |
+| A generic class as a member of a union | no |
+| One message for each mistake when the sources do not compose | yes |
 
-- `.suspending` resolvers run under a service identity; snapshots carry the principal and claims,
-  never caller credentials. A resolver that needs live caller credentials cannot suspend.
-- A deploy invalidates in-flight suspended runs (schema hash mismatch). No snapshot migration.
-- Suspension granularity is a plan node, not an entity: `Pet.owner` suspends for the whole group.
+## Requests
+
+| Feature | State |
+| --- | --- |
+| The validation rules of the specification | yes: Sangria applies them. Each error has the name of the rule, such as `UndefinedField`, and a position. |
+| Operation selection by name | yes |
+| Variables, SDL defaults and input coercion | yes: Sangria applies the rules of the specification |
+| An enum value in a variable as a JSON string | yes |
+| A custom scalar as an argument: a string, a number or a boolean | yes |
+| A custom scalar as an argument: an object or a list | no |
+| `@skip` and `@include` | yes, when the plan is made |
+| `@defer` and `@stream` | no: refused as unknown directives |
+| Introspection | yes: an operation of introspection fields only. Sangria answers it, and no resolver runs. |
+| `__schema` or `__type` next to a field that a source resolves | no: refused with `Unsupported` |
+| `__typename` | yes, in all positions |
+| Subscriptions | no: refused with `Unsupported` |
+| The root fields of a mutation run one after the other | no: they run at the same time |
+| `maxDepth` and `maxFields` | yes: checked on the plan. The planner stops when the plan has more than `maxFields` fields |
+
+Torpor removes one violation that Sangria gives incorrectly: an inline fragment with no type condition on a nullable field.
+
+## Plans
+
+- A field that a source adds with `extend type` is a node. A field in the definition of a type is read from the value that the parent node returned. A root field is always a node.
+- A plan has literal values only. Sangria substitutes the variables, fills the defaults and coerces the values before the plan is made.
+- Fragments are expanded and merged by response key before a selection set is used. So the batches do not depend on the text of the query.
+- A field that is selected on an interface has one node for each type that resolves it.
+- Mutation root fields are independent nodes. They run at the same time, not one after the other as the specification says.
+- Two aliases of the same field are two nodes. The call is made two times, and the answer is correct.
+
+## Execution
+
+- One node is one batch call. Torpor reads a key from each parent value, removes the duplicates, and sends the keys one time.
+- A key with no result is a `MISSING_KEY` error at the path of the field, with `null` data.
+- A resolver that fails gives an error at each position that it served. The other data stays.
+- A key function that throws for one parent gives an error at that position. The other positions get their values.
+- A codec that throws for one value gives an `UPSTREAM_UNAVAILABLE` error at that position, with `null` data. So does a value of a class that the composition did not see, such as a subclass of a result class.
+- `withErrors` gives each failure its message and code. The default codes are `UPSTREAM_UNAVAILABLE`, `MISSING_KEY` and `INVALID_INPUT`.
+- An error path is the absolute response path: response keys and list indexes.
+- A null in a non-null field moves up to the nearest nullable parent. The error keeps the path of the field.
+- Values stay Scala values between resolvers. Torpor writes JSON for the response and for a snapshot only.
+
+## Hooks, limits and HTTP
+
+| Feature | State |
+| --- | --- |
+| `Hooks[F]`: a span and a timing for each node, and a timing for each query | yes |
+| Two sets of hooks compose | yes: hooks only observe |
+| Authorization | no: check access in your resolvers, or in the setup function of the HTTP route |
+| `withLimits`: `maxDepth` and `maxFields` | yes |
+| `POST /graphql`: JSON body, variables and `operationName` | yes |
+| GraphQL errors as status 200 | yes |
+| A setup function for each request, to put the caller in an `IOLocal` | yes |
+
+## Durable runs
+
+| Feature | State |
+| --- | --- |
+| `Torpor.durable[F]((…))`: needs a circe codec for each class that a resolver returns | yes |
+| `Step.suspend` and `Step.complete` in a `resolver.suspending` | yes |
+| `SnapshotStore` in memory | yes |
+| `SnapshotStore` in Postgres, with skunk | yes, but not tested against a database. The DDL is in `torpor-snapshot.sql`. |
+| A resume claims the run before it does work: one writer for each run | yes |
+| A run id is a random UUID | yes |
+| The limits, hooks and error function apply to a durable run | yes |
+| A fingerprint of the schema in each snapshot. A resume refuses a different schema. | yes |
+| A run continues after a restart of the process | yes |
+| An extension field that suspends | no: root fields only |
+| The caller and its claims in the snapshot. Resume tokens with a time limit. | no |
+| `@defer`, SSE, and an HTTP endpoint to resume a run | no |
+
+## Tools
+
+| Feature | State |
+| --- | --- |
+| `torpor-testkit`: `GoldenGraphqlsTest` writes the merged schema to a file, and fails with a diff when it changes | yes |
+| `torpor-explain`: `Explain.mermaid` and `Explain.report` | yes |
+| `torpor-relay`: `Connection[A]`, `PageInfo` and `PageArgs` | yes |
+
+## Limits that you must know
+
+- A `resolver.suspending` runs again in a different process, possibly days later. It cannot use the credentials of the caller.
+- A deploy that changes the schema stops the runs that are suspended. There is no migration of snapshots.
+- A node suspends as a whole. `Pet.owner` cannot suspend for one pet of ten.
+- A binding of `ID` is for the arguments of its fragment only. Results of the type `ID` are not checked against it.
+- A leaf is written by its binding, or as the Scala type of its built-in scalar. The composition does not look for an `Encoder`. A durable server still finds the codec of each result type where the sources are composed.
