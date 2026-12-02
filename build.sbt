@@ -135,6 +135,8 @@ lazy val conformance = (project in file("modules/conformance"))
     Test / fork    := true,
     libraryDependencies ++= Seq(
       "org.scalameta"  %% "munit"                  % munitVersion       % Test,
+      "org.typelevel"  %% "munit-cats-effect"      % "2.2.1"            % Test,
+      "org.scalacheck" %% "scalacheck"             % "1.19.0"           % Test,
       "org.scala-lang" %% "scala3-tasty-inspector" % scalaVersion.value % Test
     )
   )
