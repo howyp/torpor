@@ -137,7 +137,7 @@ final class DifferentialSuite extends munit.CatsEffectSuite {
     same("""{ room(id: "r1") { name @include(if: false) } }""")
   }
 
-  test("a field that is selected in a fragment on one type, and with no fragment, is there for each type".fail) {
+  test("a field that is selected in a fragment on one type, and with no fragment, is there for each type") {
     same("""{ exhibit(id: "p1") { id ... on Sculpture { id } } }""")
   }
 }

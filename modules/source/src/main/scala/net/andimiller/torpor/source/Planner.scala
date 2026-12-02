@@ -253,7 +253,7 @@ object Planner {
           }
       }
 
-      merge(collected.result())
+      merge(parent, inherited, collected.result())
     }
 
     /** The type whose resolver serves a field of `typeName`: the interface named by `servedBy`, for a field that the
@@ -331,42 +331,58 @@ object Planner {
     private def isComposite(tpe: TypeDef): Boolean =
       tpe.kind == TypeKind.ObjectType || tpe.kind == TypeKind.InterfaceType || tpe.kind == TypeKind.UnionType
 
-    private def merge(fields: List[RawField]): List[RawField] =
-      fields.foldLeft(List.empty[RawField]) { (acc, field) =>
-        val sameKey = acc.filter(existing =>
-          existing.responseKey == field.responseKey && applicable(existing.applies, field.applies)
-        )
+    /** Gives each response key one selection for each set of types that get the same fields for it.
+      *
+      * A key can be selected more than one time, in fragments on different types: `{ id ... on Cat { id } }`. Each
+      * object type that the parent can be gets the selections that apply to it, in the order of the query. The types
+      * that get the same selections share one field, so a field with no fragment stays one field for all types.
+      */
+    private def merge(parent: TypeDef, inherited: List[String], fields: List[RawField]): List[RawField] = {
+      val universe                               = if (inherited.nonEmpty) inherited else possibleTypes(parent.name)
+      def typesOf(field: RawField): List[String] = if (field.applies.isEmpty) universe else field.applies
 
-        sameKey.find(existing => existing.name != field.name || arguments(existing) != arguments(field)) match {
-          case Some(existing) =>
+      val indexed = fields.zipWithIndex
+      indexed.foreach { case (field, index) =>
+        fields
+          .take(index)
+          .find { existing =>
+            existing.responseKey == field.responseKey && applicable(existing.applies, field.applies) &&
+            (existing.name != field.name || arguments(existing) != arguments(field))
+          }
+          .foreach { existing =>
             error(
               PlanErrorKind.MergeConflict,
               s"response key '${field.responseKey}' is used for '${existing.name}' and '${field.name}' with different arguments where their type conditions overlap (${existing.origin.render} and ${field.origin.render})",
               field.origin
             )
-            acc
-          case None           =>
-            sameKey.find(_.name == field.name) match {
-              case None           => acc :+ field
-              case Some(existing) =>
-                val applies = mergeApplies(existing.applies, field.applies)
-                acc.map { candidate =>
-                  if (candidate eq existing)
-                    candidate.copy(selections = candidate.selections ++ field.selections, applies = applies)
-                  else candidate
-                }
-            }
-        }
+          }
       }
+
+      indexed
+        .groupBy { case (field, _) => field.responseKey }
+        .values
+        .toList
+        .flatMap { sameKey =>
+          // for each type, the selections that give it this key
+          val byType = universe.map { tpe =>
+            tpe -> sameKey.collect { case (field, index) if typesOf(field).contains(tpe) => index }.sorted
+          }
+          byType.filter(_._2.nonEmpty).groupMap(_._2)(_._1).toList.map { case (indexes, types) =>
+            val parts = indexes.map(fields)
+            val all   = types.size == universe.size
+            indexes.head -> parts.head.copy(
+              selections = parts.flatMap(_.selections),
+              applies = if (all) inherited else types
+            )
+          }
+        }
+        .sortBy(_._1)
+        .map(_._2)
+    }
 
     /** Empty means "every type"; disjoint non-empty sets mean the two selections never apply to the same value. */
     private def applicable(first: List[String], second: List[String]): Boolean =
       first.isEmpty || second.isEmpty || first.exists(second.contains)
-
-    private def mergeApplies(first: List[String], second: List[String]): List[String] =
-      if (first.isEmpty) second
-      else if (second.isEmpty) first
-      else first.filter(second.contains).distinct
 
     private def arguments(field: RawField): List[(String, Value)] =
       field.args.sortBy(_.name).map(a => a.name -> a.value)
