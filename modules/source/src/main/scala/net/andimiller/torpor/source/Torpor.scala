@@ -286,19 +286,19 @@ object Torpor {
     * if a field does not have exactly one resolver in the source that declares it, if a result does not fit its SDL
     * type, or if a key function reads a Scala type that is not the type that another source returns for its parent.
     *
-    * `members` says which member of a union or an interface a class is, for each class whose name does not say it:
-    * `Torpor[IO]((loans, books), Member["Loan", OnLoan])`.
+    * A class that a resolver returns as a union or an interface says which member it is with a `__typename` of a string
+    * literal type: `def __typename: "Loan" = "Loan"`.
     */
-  inline def apply[F[_]](inline sources: Matchable, inline members: Member[?, ?]*)(using
+  inline def apply[F[_]](inline sources: Matchable)(using
       concurrent: Concurrent[F]
   ): Torpor[F] =
-    ${ ComposeMacro.plain[F]('sources, 'members, 'concurrent) }
+    ${ ComposeMacro.plain[F]('sources, 'concurrent) }
 
   /** The same, for a server whose runs can suspend. It also does not compile if a result type has no codec. */
-  inline def durable[F[_]](inline sources: Matchable, inline members: Member[?, ?]*)(using
+  inline def durable[F[_]](inline sources: Matchable)(using
       concurrent: Concurrent[F]
   ): DurableTorpor[F] =
-    ${ ComposeMacro.durable[F]('sources, 'members, 'concurrent) }
+    ${ ComposeMacro.durable[F]('sources, 'concurrent) }
 
   /** Everything that a server holds. The compose macro gives what makes the first six; the `with…` methods set the
     * others.

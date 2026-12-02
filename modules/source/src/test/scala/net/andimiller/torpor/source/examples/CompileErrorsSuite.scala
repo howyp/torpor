@@ -1,7 +1,6 @@
 package net.andimiller.torpor.source.examples
 
 import cats.effect.IO
-import net.andimiller.torpor.core.Member
 import net.andimiller.torpor.macros.schema
 import net.andimiller.torpor.source.{Source, Torpor, resolver}
 
@@ -37,53 +36,6 @@ final class CompileErrorsSuite extends munit.FunSuite {
       "Query.pets (pets).name: the SDL type String is the Scala type String, but the Scala type is PetName",
       "give Binding.result[\"String\", PetName]"
     )
-  }
-
-  // ---- a Member is a value that the composition takes ----
-
-  private inline def members(inline code: String): String = typeCheckErrors(code).map(_.message).mkString("\n")
-
-  test("with no Member, a class that is only a member of a union does not compile, and the message says what to give") {
-    val message = members("val b = new Library.Backend; Torpor[IO]((Library.Branches(b), Library.Loans(b)))")
-    assert(message.contains("cannot tell which member of the SDL type LoanResult"), message)
-    assert(message.contains("to the composition, after the sources"), message)
-  }
-
-  test("a Member that names a type that the schema does not have does not compile") {
-    val message = members(
-      """val b = new Library.Backend
-         Torpor[IO]((Library.Branches(b), Library.Loans(b)), Member["Lone", Library.OnLoan], Member["NotHeld", Library.Missing])"""
-    )
-    assert(message.contains("""Member["Lone", OnLoan]: the schema has no object type Lone"""), message)
-  }
-
-  test("a Member that names a type that is not a member of the union does not compile") {
-    val message = members(
-      """val b = new Library.Backend
-         Torpor[IO]((Library.Branches(b), Library.Loans(b)), Member["Book", Library.OnLoan], Member["NotHeld", Library.Missing])"""
-    )
-    assert(message.contains("""Member["Book", OnLoan]: Book is not a member of LoanResult (Loan, NotHeld)"""), message)
-    // one message for this mistake: not also "cannot tell which member"
-    assert(!message.contains("cannot tell which member"), message)
-  }
-
-  test("a Member for a class that no resolver returns as a union or an interface does not compile") {
-    val message = members(
-      """val b = new Library.Backend
-         Torpor[IO]((Library.Branches(b), Library.Loans(b)), Member["Loan", Library.OnLoan], Member["NotHeld", Library.Missing], Member["Book", String])"""
-    )
-    assert(
-      message.contains("""Member["Book", String]: no resolver returns String as a union or an interface"""),
-      message
-    )
-  }
-
-  test("a class is one member only") {
-    val message = members(
-      """val b = new Library.Backend
-         Torpor[IO]((Library.Branches(b), Library.Loans(b)), Member["Loan", Library.OnLoan], Member["NotHeld", Library.OnLoan], Member["NotHeld", Library.Missing])"""
-    )
-    assert(message.contains("a class is one member only"), message)
   }
 
   test("the good sources compile") {
@@ -146,10 +98,26 @@ final class CompileErrorsSuite extends munit.FunSuite {
       "defined twice"
     )
     check(
-      "two members of a union are one class",
-      typeCheckErrors("Torpor[IO](Bad.sameClassInUnion)"),
-      "cannot tell IntBox from TextBox",
-      "the same class Wrapper"
+      "a class with no __typename as a value of a union",
+      typeCheckErrors("Torpor[IO](Bad.noTypename)"),
+      "Query.shape (shapes): Square is a value of the SDL type Shape (Circle, Square), so it must say which member it is",
+      "def __typename"
+    )
+    check(
+      "a __typename that is not a member of the union",
+      typeCheckErrors("Torpor[IO](Bad.typenameNotMember)"),
+      "Triangle.__typename is \"Triangle\", which is not a member of the SDL type Shape (Circle, Square)"
+    )
+    check(
+      "a __typename that is not a string literal type",
+      typeCheckErrors("Torpor[IO](Bad.typenameNotLiteral)"),
+      "Ring.__typename must have a string literal type",
+      "but it is String"
+    )
+    check(
+      "a class that says it is one type, returned as another",
+      typeCheckErrors("Torpor[IO](Bad.typenameOfOther)"),
+      "Query.texts (boxes): Wrapper[String].__typename is \"IntBox\", but the SDL type here is TextBox"
     )
     check(
       "a durable server with no codec",

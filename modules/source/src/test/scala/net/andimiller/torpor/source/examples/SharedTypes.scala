@@ -1,7 +1,6 @@
 package net.andimiller.torpor.source.examples
 
 import cats.effect.IO
-import net.andimiller.torpor.core.Member
 import net.andimiller.torpor.macros.schema
 import net.andimiller.torpor.source.{Source, Torpor, resolver}
 

@@ -4,7 +4,7 @@ import cats.data.NonEmptyList
 import cats.effect.IO
 import io.circe.{Codec, Decoder, Encoder, Json}
 import net.andimiller.torpor.core.Step
-import net.andimiller.torpor.core.{Binding, Member}
+import net.andimiller.torpor.core.Binding
 import net.andimiller.torpor.macros.schema
 import net.andimiller.torpor.source.{DurableTorpor, Source, Torpor, resolver}
 
@@ -29,10 +29,14 @@ object Shop {
       nickname: Option[String],
       born: LocalDate,
       ownerId: Option[String]
-  )                                                                  extends Anything
-      derives Codec.AsObject
+  ) extends Anything
+      derives Codec.AsObject {
+    def __typename: "Pet" = "Pet"
+  }
   final case class Address(city: String) derives Codec.AsObject
-  final case class Owner(id: String, name: String, address: Address) extends Anything derives Codec.AsObject
+  final case class Owner(id: String, name: String, address: Address) extends Anything derives Codec.AsObject {
+    def __typename: "Owner" = "Owner"
+  }
   final case class Maker(name: String) derives Codec.AsObject
   final case class Adoption(id: String, status: String, petId: String) derives Codec.AsObject
 

@@ -3,7 +3,7 @@ package net.andimiller.torpor.source.examples
 import cats.data.NonEmptyList
 import cats.effect.IO
 import cats.syntax.all.*
-import net.andimiller.torpor.core.{FieldCoordinate, FieldError, HookError, InvalidInputException, Member}
+import net.andimiller.torpor.core.{FieldCoordinate, FieldError, HookError, InvalidInputException}
 import net.andimiller.torpor.macros.schema
 import net.andimiller.torpor.source.{Source, Torpor, resolver}
 
@@ -19,18 +19,26 @@ object Library {
   }
 
   final case class Branch(id: String, name: String) {
-    def held: Held = Held(List(id))
+    def __typename: "Branch" = "Branch"
+    def held: Held           = Held(List(id))
   }
 
   final case class BranchSet(branches: List[Branch]) {
-    def held: Held = Held(branches.map(_.id).distinct)
+    def __typename: "BranchSet" = "BranchSet"
+    def held: Held              = Held(branches.map(_.id).distinct)
   }
 
-  final case class Book(id: String, title: String)
+  final case class Book(id: String, title: String) {
+    def __typename: "Book" = "Book"
+  }
 
-  // These two classes are produced only as members of the union, and their names are not the names of the members.
-  final case class OnLoan(book: String, held: Held)
-  final case class Missing(missing: List[String])
+  // The names of these two classes are not the names of the members, and `__typename` says which member each is.
+  final case class OnLoan(book: String, held: Held) {
+    def __typename: "Loan" = "Loan"
+  }
+  final case class Missing(missing: List[String])   {
+    def __typename: "NotHeld" = "NotHeld"
+  }
 
   /** A Scala union type. It needs no encoder. */
   type LoanResult = OnLoan | Missing
@@ -222,6 +230,6 @@ object Library {
 
   // `OnLoan` and `Missing` are returned only as a `LoanResult`, and their names are not the names of its members
   def torpor(backend: Backend): Torpor[IO] =
-    Torpor[IO]((Branches(backend), Loans(backend)), Member["Loan", OnLoan], Member["NotHeld", Missing])
+    Torpor[IO]((Branches(backend), Loans(backend)))
       .withErrors(errors)
 }

@@ -79,7 +79,7 @@ The four rules that Torpor adds:
 | A domain type for a built-in scalar with no `Binding.result`, or a `Long` for an `Int` | no: a compile error that says which binding to give |
 | A result field of an enum with no binding is one of its values as a string literal | yes: a `String` is a compile error |
 | One class for more than one SDL type, such as `Connection[Pet]` and `Connection[Owner]` | yes |
-| A union or an interface: Torpor tells the member from the class of the value | yes |
+| A union or an interface: each class says which member it is with a `__typename` of a string literal type | yes |
 | A Scala union type as a result, such as `Cat \| Dog` | yes |
 | `Member`: names the member when the class does not show it. The composition takes it after the sources. | yes |
 | A `Member` that names a type that is not in the union, or that no result uses | no: a compile error |

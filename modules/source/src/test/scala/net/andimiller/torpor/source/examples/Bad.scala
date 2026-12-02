@@ -2,7 +2,6 @@ package net.andimiller.torpor.source.examples
 
 import cats.data.NonEmptyList
 import cats.effect.IO
-import net.andimiller.torpor.core.Member
 import net.andimiller.torpor.macros.schema
 import net.andimiller.torpor.source.{Source, Torpor, resolver}
 
@@ -84,18 +83,47 @@ object Bad {
       .batch((_, ids: NonEmptyList[String]) => IO.pure(Map.empty[String, Int]))
   )
 
-  // a union whose two members are the same class at runtime
-  val boxes            = schema.definition("""
+  // a class that says it is one type, returned as another
+  val boxes = schema.definition("""
     type IntBox { value: Int! }
     type TextBox { value: String! }
     union AnyBox = IntBox | TextBox
     extend type Query { ints: IntBox! texts: TextBox! any: AnyBox }
     """)
-  final case class Wrapper[A](value: A)
-  val sameClassInUnion = Source[IO]("boxes", boxes)(
+  final case class Wrapper[A](value: A) {
+    def __typename: "IntBox" = "IntBox"
+  }
+  val typenameOfOther = Source[IO]("boxes", boxes)(
     resolver.root[IO](boxes.Query.ints)(_ => IO.pure(Wrapper(1))),
     resolver.root[IO](boxes.Query.texts)(_ => IO.pure(Wrapper("a"))),
     resolver.root[IO](boxes.Query.any)(_ => IO.pure(Option.empty[Wrapper[Int]]))
+  )
+
+  // classes that are values of a union, with a `__typename` that is absent, not a member, or not a literal
+  val shapes = schema.definition("""
+    type Square { side: Int! }
+    type Circle { radius: Int! }
+    union Shape = Square | Circle
+    extend type Query { shape: Shape }
+    """)
+  final case class Square(side: Int)
+  final case class Circle(radius: Int) {
+    def __typename: "Circle" = "Circle"
+  }
+  final case class Triangle(side: Int) {
+    def __typename: "Triangle" = "Triangle"
+  }
+  final case class Ring(radius: Int)   {
+    def __typename: String = "Circle"
+  }
+  val noTypename = Source[IO]("shapes", shapes)(
+    resolver.root[IO](shapes.Query.shape)(_ => IO.pure(Option.empty[Square | Circle]))
+  )
+  val typenameNotMember  = Source[IO]("shapes", shapes)(
+    resolver.root[IO](shapes.Query.shape)(_ => IO.pure(Option.empty[Circle | Triangle]))
+  )
+  val typenameNotLiteral = Source[IO]("shapes", shapes)(
+    resolver.root[IO](shapes.Query.shape)(_ => IO.pure(Option.empty[Ring]))
   )
 
   // an interface's resolver serves `Tagged.label`, and the source gives `Tagged.label` a resolver too

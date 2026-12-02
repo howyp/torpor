@@ -12,6 +12,7 @@ You write the schema as SDL, and the compiler checks it against your resolvers. 
     - [Sources can be composed, with built-in batching](#sources-can-be-composed-with-built-in-batching)
     - [The compiler checks the composition](#the-compiler-checks-the-composition)
     - [Arguments have the types of the SDL](#arguments-have-the-types-of-the-sdl)
+    - [A class says which member it is](#a-class-says-which-member-it-is)
     - [A plan is data](#a-plan-is-data)
     - [A run can outlive the request](#a-run-can-outlive-the-request)
     - [Errors are values](#errors-are-values)
@@ -178,7 +179,7 @@ val torpor =
 - A result field of a bound type does not have the bound Scala type.
 - A result field of a built-in scalar has a Scala type that is not its own and has no result binding, such as a `Long` for an `Int`.
 - A result field of an enum with no binding is a `String`, not one of the values of the enum.
-- Torpor cannot tell which member of a union or an interface a class is.
+- A class that a resolver returns as a union or an interface has no `__typename`, or its `__typename` does not name a member.
 
 A request is checked at runtime, because it comes from a client: Torpor validates each query against the schema before it makes a plan.
 
@@ -276,6 +277,36 @@ val pets = schema
   extend type Query { pets(page: Paging): [Pet!]! }
   """)
 ```
+
+### A class says which member it is
+
+Where the type of a field is a union or an interface, the response must say which member each value is. Torpor does not look at the name of a class for this. Each class that a resolver returns there has a `__typename`, and its type is the string literal of the member. Torpor reads it as it reads the other fields, and checks the class against that member when your code compiles.
+
+```scala mdoc:silent
+// Define a union of two object types
+val lending = schema.definition("""
+  type Loan { book: String! }
+  type Reservation { position: Int! }
+  union Lending = Loan | Reservation
+  extend type Query { lending(book: String!): Lending }
+  """)
+
+// Each class says which member it is. The names of the classes do not matter.
+sealed trait LendingState
+final case class OnLoan(book: String) extends LendingState {
+  def __typename: "Loan" = "Loan"
+}
+final case class OnHold(position: Int) extends LendingState {
+  def __typename: "Reservation" = "Reservation"
+}
+
+// A resolver can return the sealed type, or a Scala union type such as 'OnLoan | OnHold'
+val lendingSource = Source[IO]("lending", lending)(
+  resolver.root[IO](lending.Query.lending)(args => IO.pure(Option[LendingState](OnLoan(args.book))))
+)
+```
+
+Write `__typename` as a `def` in the body of the class, not as a parameter, so that a codec of the class does not write it. A class with a `__typename` is that type in all positions: it does not compile where the field has a different object type.
 
 ### A plan is data
 
@@ -653,7 +684,7 @@ These features work now:
 | Bindings | `Binding.scalar`, `Binding.enumeration` and `Binding.input` give an SDL type a Scala type, with its codec. `Binding.result` gives a built-in scalar one more Scala type for its result fields. Each fragment takes the `Bindings` of the application, and the sources must agree on each binding. A bound type is checked and written on output. |
 | Planner | A query becomes a graph of batch calls. The plan has literal argument values only. |
 | Batched arguments | The arguments of each field come to the batch function one time for each set of arguments |
-| Unions and interfaces | Fragments with type conditions, and `__typename` in all positions. Torpor tells the member from the class of the value. A resolver can return a Scala union type, such as `Cat \| Dog`. When the class does not show the member, give a `Member` to the composition: `Torpor[IO]((sources), Member["Loan", OnLoan])`. |
+| Unions and interfaces | Fragments with type conditions, and `__typename` in all positions. Each class says which member it is with a `__typename` of a string literal type. A resolver can return a sealed type or a Scala union type, such as `Cat \| Dog`. |
 | Null bubbling | A null in a non-null field moves up to the nearest nullable parent. The error keeps the path of the field. |
 | Executor | One call for each node. A node starts when the node that gives its keys is done. Values stay Scala values between resolvers. Errors are values, with response paths. |
 | Errors | `withErrors`: one function gives each failure its message and code |

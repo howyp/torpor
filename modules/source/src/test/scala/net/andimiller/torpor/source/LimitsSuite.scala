@@ -7,9 +7,15 @@ import net.andimiller.torpor.source.{Planner, Source, Torpor, resolver}
 
 object LimitsFixture {
 
-  final case class A(id: String, name: String)
-  final case class B(id: String, name: String)
-  final case class C(id: String, name: String)
+  final case class A(id: String, name: String) {
+    def __typename: "A" = "A"
+  }
+  final case class B(id: String, name: String) {
+    def __typename: "B" = "B"
+  }
+  final case class C(id: String, name: String) {
+    def __typename: "C" = "C"
+  }
 
   // `id` and `name` are in the value of each implementer. `children` is a resolver on each implementer, so it is
   // planned once for each.
