@@ -133,7 +133,7 @@ final class DifferentialSuite extends munit.CatsEffectSuite {
     same("{ featured { ... on Painting { id ... on Exhibit { ... on Sculpture { title } } } } }")
   }
 
-  test("a selection set where a directive removes each field is an empty object".fail) {
+  test("a selection set where a directive removes each field is an empty object") {
     same("""{ room(id: "r1") { name @include(if: false) } }""")
   }
 

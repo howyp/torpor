@@ -350,8 +350,12 @@ final class Executor[F[_]: Concurrent] private[torpor] (
         val (json, bubble) =
           // the encoder of a leaf is for the type that the resolver returns, so it gets the value as the resolver
           // gave it: an `Option` stays an `Option`
-          if (node.selectionSet.isEmpty) leaf(if (raw == null) Json.Null else leaves(node.field)(raw), tpe, at)
-          else value(node.selectionSet, raw, at, tpe)
+          // A node of a leaf has a writer. A node of an object has none, also where directives removed each field
+          // of its selection set: that value is an empty object.
+          leaves.get(node.field) match {
+            case Some(write) => leaf(if (raw == null) Json.Null else write(raw), tpe, at)
+            case None        => value(node.selectionSet, raw, at, tpe)
+          }
         (key, json, bubble)
     }
 
