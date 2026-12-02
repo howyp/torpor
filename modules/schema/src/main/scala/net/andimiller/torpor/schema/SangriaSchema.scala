@@ -318,10 +318,11 @@ private[torpor] object SangriaSchema {
       (value, _) => value
   }
 
-  /** Sangria refuses `{ dog { ... { name } } }` when `dog` is nullable: it says that a `Dog` can never be a `Dog`. An
-    * inline fragment with no type condition has the type of its parent, so the specification always permits it.
+  /** Sangria refuses `{ dog { ... { name } } }` when `dog` is nullable: it says that a `Dog` can never be a `Dog`. For
+    * a field that is a list it says that a `Dog` can never be a `[Dog!]`. An inline fragment with no type condition has
+    * the type of its parent, so the specification always permits it.
     */
-  private val sameType = """type '([^']+)' can never be of type '\1'""".r
+  private val sameType = """type '([^']+)' can never be of type '\[*\1[\]!]*'""".r
 
   private def isFalseSpread(error: ValidationError): Boolean =
     error.rule == "TypeIncompatibleAnonSpread" && sameType.findFirstIn(error.detail).isDefined

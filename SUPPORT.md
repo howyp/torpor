@@ -107,7 +107,7 @@ The four rules that Torpor adds:
 | The root fields of a mutation run one after the other | no: they run at the same time |
 | `maxDepth` and `maxFields` | yes: checked on the plan. The planner stops when the plan has more than `maxFields` fields |
 
-Torpor removes one violation that Sangria gives incorrectly: an inline fragment with no type condition on a nullable field.
+Torpor removes one violation that Sangria gives incorrectly: an inline fragment with no type condition, on a field that is nullable or a list.
 
 ## Plans
 

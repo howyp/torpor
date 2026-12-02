@@ -117,7 +117,7 @@ final class DifferentialSuite extends munit.CatsEffectSuite {
     same("{ featured { ... on Painting { __typename } } }")
   }
 
-  test("an inline fragment with no type condition, in a field that is a list".fail) {
+  test("an inline fragment with no type condition, in a field that is a list") {
     same("{ rooms { ... { id } } }")
   }
 
