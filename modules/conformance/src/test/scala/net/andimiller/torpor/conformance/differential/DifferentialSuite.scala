@@ -14,17 +14,9 @@ import org.scalacheck.rng.Seed
   */
 final class DifferentialSuite extends munit.CatsEffectSuite {
 
-  // Each shape that is off here has a test of its own below.
   private val generator = new QueryGen(
     Gallery.torpor.schema,
-    values = Map("id" -> (Gallery.roomIds ++ Gallery.exhibitIds), "ids" -> Gallery.artistIds),
-    shapes = QueryGen.Shapes(
-      bareFragments = false,
-      typenameInFragments = false,
-      fragmentsThatCannotApply = false,
-      emptySelections = false,
-      oneKeyUnderTwoConditions = false
-    )
+    values = Map("id" -> (Gallery.roomIds ++ Gallery.exhibitIds), "ids" -> Gallery.artistIds)
   )
 
   private def requestOf(seed: Long): Request =
@@ -111,7 +103,7 @@ final class DifferentialSuite extends munit.CatsEffectSuite {
     check(1 to 2000)
   }
 
-  // ---- the shapes that the generator leaves out ----
+  // ---- shapes that the generated queries showed to be wrong, each as its smallest query ----
 
   test("__typename in a fragment on one member of a union is written for that member only") {
     same("{ featured { ... on Painting { __typename } } }")
