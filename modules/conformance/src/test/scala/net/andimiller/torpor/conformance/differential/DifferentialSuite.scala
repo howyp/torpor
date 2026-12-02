@@ -129,7 +129,7 @@ final class DifferentialSuite extends munit.CatsEffectSuite {
     same("""{ room(id: "r1") { ... { id } } }""")
   }
 
-  test("a fragment on a type that no value can be at that place adds nothing".fail) {
+  test("a fragment on a type that no value can be at that place adds nothing") {
     same("{ featured { ... on Painting { id ... on Exhibit { ... on Sculpture { title } } } } }")
   }
 

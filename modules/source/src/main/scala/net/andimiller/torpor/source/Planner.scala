@@ -306,14 +306,10 @@ object Planner {
         case Some(condition) =>
           val parentPossible = if (inherited.nonEmpty) inherited else possibleTypes(parent.name)
           val overlap        = possibleTypes(conditionName).filter(parentPossible.contains)
-          if (overlap.isEmpty) {
-            error(
-              PlanErrorKind.InvalidField,
-              s"fragment on '$conditionName' can never apply to '${parent.name}'",
-              at
-            )
-            None
-          } else if (condition.name == parent.name) Some((condition, inherited))
+          // No value at this place can be of the type of the fragment, because a fragment around it has fewer types.
+          // The fragment adds nothing. Validation has refused a fragment that the type of the parent cannot be.
+          if (overlap.isEmpty) None
+          else if (condition.name == parent.name) Some((condition, inherited))
           else Some((condition, overlap.sorted))
       }
 
