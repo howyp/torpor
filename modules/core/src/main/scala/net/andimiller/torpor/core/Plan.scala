@@ -36,7 +36,7 @@ final case class Plan(rootType: String, roots: SelectionSet, nodes: List[PlanNod
         .map {
           case InlineField(_, _, selections, _, _) => 1 + selectionDepth(selections)
           case NodeField(_, _, id, _, _)           => 1 + nodeDepth(id)
-          case TypeNameField(_, _)                 => 1
+          case TypeNameField(_, _, _)              => 1
         }
         .maxOption
         .getOrElse(0)
@@ -45,7 +45,7 @@ final case class Plan(rootType: String, roots: SelectionSet, nodes: List[PlanNod
       .map {
         case InlineField(_, _, selections, _, _) => 1 + selectionDepth(selections)
         case NodeField(_, _, id, _, _)           => 1 + nodeDepth(id)
-        case TypeNameField(_, _)                 => 1
+        case TypeNameField(_, _, _)              => 1
       }
       .maxOption
       .getOrElse(0)
@@ -57,7 +57,7 @@ final case class Plan(rootType: String, roots: SelectionSet, nodes: List[PlanNod
       selectionSet.selections.map {
         case InlineField(_, _, selections, _, _) => 1 + of(selections)
         case NodeField(_, _, _, _, _)            => 1
-        case TypeNameField(_, _)                 => 1
+        case TypeNameField(_, _, _)              => 1
       }.sum
 
     of(roots) + nodes.map(node => of(node.selectionSet)).sum
@@ -136,6 +136,4 @@ final case class NodeField(
 ) extends Selection
 
 /** `__typename`, answered from the value when the resolver declared one, otherwise from the static type. */
-final case class TypeNameField(responseKey: String, staticName: String) extends Selection {
-  def appliesTo: List[String] = Nil
-}
+final case class TypeNameField(responseKey: String, staticName: String, appliesTo: List[String] = Nil) extends Selection

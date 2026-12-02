@@ -113,7 +113,7 @@ final class DifferentialSuite extends munit.CatsEffectSuite {
 
   // ---- the shapes that the generator leaves out ----
 
-  test("__typename in a fragment on one member of a union is written for that member only".fail) {
+  test("__typename in a fragment on one member of a union is written for that member only") {
     same("{ featured { ... on Painting { __typename } } }")
   }
 

@@ -330,7 +330,7 @@ final class Executor[F[_]: Concurrent] private[torpor] (
         accessors: ObjectAccess,
         path: List[PathSegment]
     ): (String, Json, Boolean) = sel match {
-      case TypeNameField(key, static)                  =>
+      case TypeNameField(key, static, _)               =>
         (key, Json.fromString(if (accessors == null) static else accessors.typeName), false)
       case InlineField(key, field, selections, tpe, _) =>
         val at             = path :+ PathSegment.Field(key)

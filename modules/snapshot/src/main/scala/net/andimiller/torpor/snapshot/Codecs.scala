@@ -104,8 +104,13 @@ object Codecs {
         "tpe"         := tpe,
         "appliesTo"   := appliesTo
       )
-    case TypeNameField(responseKey, staticName)                      =>
-      Json.obj("kind" := "typename", "responseKey" := responseKey, "staticName" := staticName)
+    case TypeNameField(responseKey, staticName, appliesTo)           =>
+      Json.obj(
+        "kind"        := "typename",
+        "responseKey" := responseKey,
+        "staticName"  := staticName,
+        "appliesTo"   := appliesTo
+      )
   }
   implicit val selectionDecoder: Decoder[Selection]       = Decoder.instance { c =>
     c.get[String]("kind").flatMap {
@@ -126,7 +131,11 @@ object Codecs {
           c.getOrElse[List[String]]("appliesTo")(Nil)
         ).mapN(NodeField.apply)
       case "typename" =>
-        (c.get[String]("responseKey"), c.get[String]("staticName")).mapN(TypeNameField.apply)
+        (
+          c.get[String]("responseKey"),
+          c.get[String]("staticName"),
+          c.getOrElse[List[String]]("appliesTo")(Nil)
+        ).mapN(TypeNameField.apply)
       case other      => Left(DecodingFailure(s"unknown selection kind $other", c.history))
     }
   }

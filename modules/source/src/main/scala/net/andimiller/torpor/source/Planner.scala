@@ -383,7 +383,7 @@ object Planner {
       tooMany = planned > limits.maxFields
       val selections = (if (tooMany) Nil else fields).flatMap { raw =>
         if (raw.name == "__typename") {
-          Some(TypeNameField(raw.responseKey, raw.condition))
+          Some(TypeNameField(raw.responseKey, raw.condition, raw.applies))
         } else {
           val definition             = raw.definition
           val childName              = definition.tpe.named
