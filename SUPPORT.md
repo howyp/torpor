@@ -50,8 +50,8 @@ The four rules that Torpor adds:
 | An enum as a union of string literals | yes |
 | `Binding.scalar`: a custom scalar, an enum or `ID` as a Scala type, with the circe codec of that type | yes |
 | `Binding.enumeration`: an enum as a Scala enum, with no codec. The macro checks the cases against the SDL values. | yes |
-| `Binding.input`: an input object as a Scala type, with its circe `Decoder` | yes |
-| `Binding.result`: a Scala type that a result field of a built-in scalar can have, with its circe `Encoder`. One scalar can have more than one. | yes |
+| `ServerBinding.input`: an input object as a Scala type, with its circe `Decoder` | yes |
+| `ServerBinding.result`: a Scala type that a result field of a built-in scalar can have, with its circe `Encoder`. One scalar can have more than one. | yes |
 | `Bindings(…)`: the bindings of an application as one value, which each fragment takes with `schema.binds(bindings)` | yes |
 | A fragment can take a binding for a type that it does not declare | yes |
 | Two sources that bind one SDL type to different Scala types | no: a compile error that names both sources |
@@ -75,8 +75,8 @@ The four rules that Torpor adds:
 | A result of an object type that is not a case class | no: a compile error |
 | A member that the SDL does not declare, for use as a key | yes |
 | A result field of a built-in scalar is its own Scala type: `Int`, `Double`, `String` or `Boolean`. `Short`, `Byte` and `Float` are also accepted. | yes |
-| A domain type for a built-in scalar, with a `Binding.result` | yes |
-| A domain type for a built-in scalar with no `Binding.result`, or a `Long` for an `Int` | no: a compile error that says which binding to give |
+| A domain type for a built-in scalar, with a `ServerBinding.result` | yes |
+| A domain type for a built-in scalar with no `ServerBinding.result`, or a `Long` for an `Int` | no: a compile error that says which binding to give |
 | A result field of an enum with no binding is one of its values as a string literal | yes: a `String` is a compile error |
 | One class for more than one SDL type, such as `Connection[Pet]` and `Connection[Owner]` | yes |
 | A union or an interface: the `ObjectType` of each class says which member it is | yes |
@@ -167,6 +167,31 @@ Torpor removes one violation that Sangria gives incorrectly: an inline fragment 
 | `torpor-testkit`: `GoldenGraphqlsTest` writes the merged schema to a file, and fails with a diff when it changes | yes |
 | `torpor-explain`: `Explain.mermaid` and `Explain.report` | yes |
 | `torpor-relay`: `Connection[A]`, `PageInfo` and `PageArgs` | yes |
+
+## Client
+
+`torpor-client` checks an operation when the code that states it compiles, and runs it over HTTP.
+
+| Feature | State |
+| --- | --- |
+| The document validated against the schema, with the validator of the server | yes |
+| A document from literals and `inline val`s with `s"…"` | yes |
+| The schema as a constant, `Api.definition(…)`: a literal or an `inline val` | yes |
+| The schema parsed one time for each compiler, for all the operations that use it | yes |
+| The response type made from the document, as a record with a member for each selected field | yes |
+| Fields that can be null, and fields that a fragment, `@skip` or `@include` can omit, read as `Option` | yes |
+| A union or an interface: `__typename` as the names of its types, and a view for each type (`asShelter`) | yes. The client adds `__typename` to the document that it sends. |
+| `Binding.scalar` and `Binding.enumeration`, the same values that the server takes | yes, in both directions |
+| `ClientBinding.field["Pet.id", PetId]`: the Scala type of one field of the response | yes |
+| A `ServerBinding` given to the client | a compile error |
+| A custom scalar with no binding | a compile error |
+| Variables given by name and checked against the declared ones. `None` is not sent, and `null` is sent as null. | yes |
+| A variable of a bound type given as its Scala type, and written by its binding | yes |
+| Input objects written with `input(…)` or a case class, and checked against the input type | yes |
+| A list of input objects with different fields | yes |
+| Variables kept as Scala values until the client sends them | yes |
+| Errors in the response raised as `GraphQLFailure`, with the data that the server sent with them | yes |
+| Subscriptions, `@defer` and persisted queries | no |
 
 ## Limits that you must know
 
