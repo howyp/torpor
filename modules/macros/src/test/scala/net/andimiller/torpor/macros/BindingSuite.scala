@@ -1,7 +1,7 @@
 package net.andimiller.torpor.macros
 
 import io.circe.{Decoder, Encoder, Json}
-import net.andimiller.torpor.core.{Argument, Binding, Bindings, FieldCoordinate, Value}
+import net.andimiller.torpor.core.{Argument, Binding, Bindings, FieldCoordinate, ServerBinding, Value}
 
 import java.time.LocalDate
 import scala.compiletime.testing.typeCheckErrors
@@ -32,7 +32,7 @@ object BindingFixtures {
     Binding.scalar["Date", LocalDate],
     Binding.scalar["Stamp", Stamp],
     Binding.enumeration["Direction", Direction],
-    Binding.input["Filter", Filter]
+    ServerBinding.input["Filter", Filter]
   )
 
   // a binding of `ID` is for the fragment that takes it
@@ -187,8 +187,8 @@ final class BindingSuite extends munit.FunSuite {
 
   test("each kind of binding is for its kind of SDL type") {
     refused(
-      """schema.binds(Binding.input["Direction", String]).definition("enum Direction { ASC DESC } type Query { v: String }")""",
-      "Direction is a enum, and Binding.input is for an input object"
+      """schema.binds(ServerBinding.input["Direction", String]).definition("enum Direction { ASC DESC } type Query { v: String }")""",
+      "Direction is a enum, and ServerBinding.input is for an input object"
     )
     refused(
       """schema.binds(Binding.enumeration["Date", BindingFixtures.Direction]).definition("scalar Date type Query { v: String }")""",

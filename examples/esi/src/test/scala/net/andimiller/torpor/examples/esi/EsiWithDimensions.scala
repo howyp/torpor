@@ -2,7 +2,7 @@ package net.andimiller.torpor.examples.esi
 
 import cats.data.NonEmptyList
 import cats.effect.IO
-import net.andimiller.torpor.core.{Binding, Bindings}
+import net.andimiller.torpor.core.{Binding, Bindings, ServerBinding}
 import net.andimiller.torpor.examples.esi.client.*
 import net.andimiller.torpor.macros.schema
 import net.andimiller.torpor.source.{Source, Torpor, resolver}
@@ -17,7 +17,7 @@ import net.andimiller.torpor.source.Produces
 object EsiWithDimensions {
 
   // ESI ids are numbers, so each fragment reads its `ID` arguments as a Long
-  private val ids = Bindings(Binding.scalar["ID", Long], Binding.result["ID", Long])
+  private val ids = Bindings(Binding.scalar["ID", Long], ServerBinding.result["ID", Long])
 
   val characters =
     schema

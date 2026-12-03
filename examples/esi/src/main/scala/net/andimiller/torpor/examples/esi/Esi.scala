@@ -6,7 +6,7 @@ import cats.syntax.all._
 import com.comcast.ip4s.*
 import net.andimiller.torpor.examples.esi.client.*
 import net.andimiller.torpor.http.TorporHttp
-import net.andimiller.torpor.core.{Binding, Bindings, ObjectType}
+import net.andimiller.torpor.core.{Binding, Bindings, ObjectType, ServerBinding}
 import net.andimiller.torpor.macros.schema
 import net.andimiller.torpor.source.*
 import org.http4s.ember.client.EmberClientBuilder
@@ -23,7 +23,7 @@ import org.http4s.server.Router
 object EsiGraphQL {
 
   // ESI ids are numbers. Each fragment reads its `ID` arguments as a Long, and a result field of `ID` can be a Long
-  private val idAsLong = Bindings(Binding.scalar["ID", Long], Binding.result["ID", Long])
+  private val idAsLong = Bindings(Binding.scalar["ID", Long], ServerBinding.result["ID", Long])
 
   val characters =
     schema

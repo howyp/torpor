@@ -50,7 +50,7 @@ private[torpor] enum ArgumentShape {
   /** `Left` says why a value does not fit. The planner has coerced each argument to its SDL type, so a `Left` is a
     * bound type that its binding refuses, or a defect.
     */
-  def read(value: Value, bindings: Map[String, Binding[?, ?]]): Either[String, Any] = {
+  def read(value: Value, bindings: Map[String, TypeBinding[?, ?]]): Either[String, Any] = {
     def unexpected(wanted: String): Left[String, Nothing] = Left(s"expected $wanted, got $value")
     (this, value) match {
       case (Optional(_), Value.NullValue)                           => Right(None)

@@ -1,7 +1,7 @@
 package net.andimiller.torpor.source.examples
 
 import cats.effect.IO
-import net.andimiller.torpor.core.{Binding, ObjectType}
+import net.andimiller.torpor.core.{Binding, ObjectType, ServerBinding}
 import net.andimiller.torpor.macros.schema
 import net.andimiller.torpor.source.{Source, Torpor, resolver}
 
@@ -35,7 +35,7 @@ final class CompileErrorsSuite extends munit.FunSuite {
       "a domain type for a String field",
       typeCheckErrors("Torpor[IO](Bad.domainLeaf, Bad.objects)"),
       "Query.pets (pets).name: the SDL type String is the Scala type String, but the Scala type is PetName",
-      "give Binding.result[\"String\", PetName]"
+      "give ServerBinding.result[\"String\", PetName]"
     )
   }
 
@@ -58,12 +58,12 @@ final class CompileErrorsSuite extends munit.FunSuite {
   }
 
   test("the composition does not take a Binding") {
-    val message = errorsOf("Torpor[IO]((Bad.good, Bad.ownersGood), Binding.result[\"ID\", Long])")
+    val message = errorsOf("Torpor[IO]((Bad.good, Bad.ownersGood), ServerBinding.result[\"ID\", Long])")
     assert(message.contains("Binding"), message)
   }
 
   test("the composition takes a tuple of ObjectType values only") {
-    val message = errorsOf("Torpor[IO]((Bad.good, Bad.ownersGood), (Bad.objects, Binding.result[\"ID\", Long]))")
+    val message = errorsOf("Torpor[IO]((Bad.good, Bad.ownersGood), (Bad.objects, ServerBinding.result[\"ID\", Long]))")
     assert(message.contains("the composition takes ObjectType[…] and ObjectType.sealedTrait[…]"), message)
   }
 
