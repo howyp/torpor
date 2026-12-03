@@ -4,7 +4,7 @@ import cats.data.NonEmptyList
 import cats.effect.IO
 import io.circe.{Codec, Decoder, Encoder, Json}
 import net.andimiller.torpor.core.Step
-import net.andimiller.torpor.core.Binding
+import net.andimiller.torpor.core.{Binding, ObjectType}
 import net.andimiller.torpor.macros.schema
 import net.andimiller.torpor.source.{DurableTorpor, Source, Torpor, resolver}
 
@@ -29,16 +29,15 @@ object Shop {
       nickname: Option[String],
       born: LocalDate,
       ownerId: Option[String]
-  ) extends Anything
-      derives Codec.AsObject {
-    def __typename: "Pet" = "Pet"
-  }
+  )                                                                  extends Anything
+      derives Codec.AsObject
   final case class Address(city: String) derives Codec.AsObject
-  final case class Owner(id: String, name: String, address: Address) extends Anything derives Codec.AsObject {
-    def __typename: "Owner" = "Owner"
-  }
+  final case class Owner(id: String, name: String, address: Address) extends Anything derives Codec.AsObject
   final case class Maker(name: String) derives Codec.AsObject
   final case class Adoption(id: String, status: String, petId: String) derives Codec.AsObject
+
+  // `Pet` and `Owner` are the cases of `Anything`, and each has the name of its SDL type
+  val objects = ObjectType.sealedTrait["Anything", Anything]
 
   val pets = schema
     .binds(Binding.scalar["Date", LocalDate], Binding.enumeration["Species", Species])
@@ -134,9 +133,9 @@ object Shop {
     )
 
   def torpor(calls: Calls): Torpor[IO] =
-    Torpor[IO]((petsSource(calls), ownersSource(calls)))
+    Torpor[IO]((petsSource(calls), ownersSource(calls)), objects)
 
   /** Durable: the compiler asks for a codec for every result type. */
   def durable(calls: Calls): DurableTorpor[IO] =
-    Torpor.durable[IO]((petsSource(calls), ownersSource(calls), adoptionsSource(calls)))
+    Torpor.durable[IO]((petsSource(calls), ownersSource(calls), adoptionsSource(calls)), objects)
 }

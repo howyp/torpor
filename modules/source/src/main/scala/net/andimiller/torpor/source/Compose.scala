@@ -2,7 +2,7 @@ package net.andimiller.torpor.source
 
 import cats.effect.Concurrent
 import io.circe.{Decoder, Encoder, Json}
-import net.andimiller.torpor.core.{Binding, FieldAccess, FieldCoordinate, ObjectAccess, Sdl, SnapshotCodec}
+import net.andimiller.torpor.core.{Binding, FieldAccess, FieldCoordinate, ObjectAccess, ObjectType, Sdl, SnapshotCodec}
 import net.andimiller.torpor.schema.{Schema, SdlFragment, TypeDef as SdlTypeDef, TypeKind, TypeRef as SdlRef}
 
 import scala.collection.mutable
@@ -12,13 +12,14 @@ object ComposeMacro {
 
   def plain[F[_]: Type](
       sources: Expr[Matchable],
+      objectTypes: Expr[Tuple | ObjectType[?, ?] | ObjectType.SealedTrait[?, ?]],
       concurrent: Expr[Concurrent[F]]
   )(using Quotes): Expr[Torpor[F]] = {
     '{
       val all      = Source.all[F]($sources)
       val bindings = ComposeMacro.bindings(all)
       ${
-        val (objects, leaves, _) = checked[F](sources, 'bindings, isDurable = false)
+        val (objects, leaves, _) = checked[F](sources, objectTypes, 'bindings, isDurable = false)
         '{ Torpor.build[F](all, $objects, $leaves)(using $concurrent) }
       }
     }
@@ -26,13 +27,14 @@ object ComposeMacro {
 
   def durable[F[_]: Type](
       sources: Expr[Matchable],
+      objectTypes: Expr[Tuple | ObjectType[?, ?] | ObjectType.SealedTrait[?, ?]],
       concurrent: Expr[Concurrent[F]]
   )(using Quotes): Expr[DurableTorpor[F]] = {
     '{
       val all      = Source.all[F]($sources)
       val bindings = ComposeMacro.bindings(all)
       ${
-        val (objects, leaves, codecs) = checked[F](sources, 'bindings, isDurable = true)
+        val (objects, leaves, codecs) = checked[F](sources, objectTypes, 'bindings, isDurable = true)
         '{ Torpor.buildDurable[F](all, $objects, $leaves, $codecs)(using $concurrent) }
       }
     }
@@ -57,6 +59,7 @@ object ComposeMacro {
     */
   private def checked[F[_]: Type](
       sources: Expr[Matchable],
+      objectTypes: Expr[Tuple | ObjectType[?, ?] | ObjectType.SealedTrait[?, ?]],
       bindings: Expr[Map[String, Binding[?, ?]]],
       isDurable: Boolean
   )(using Quotes): (
@@ -80,6 +83,38 @@ object ComposeMacro {
     def literal(tpe: TypeRepr): String = tpe.dealias match {
       case ConstantType(StringConstant(s)) => s
       case other                           => report.errorAndAbort(s"expected a literal string type, found ${other.show}")
+    }
+
+    // ---- 0. the object types, from the type of the value that the composition took after the sources ----
+
+    /** Each object type and sealed trait in a value: the value itself, or each element of a tuple, also nested. */
+    def objectTypeValues(tpe: TypeRepr): List[TypeRepr] =
+      if (tpe <:< TypeRepr.of[ObjectType[?, ?]] || tpe <:< TypeRepr.of[ObjectType.SealedTrait[?, ?]]) List(tpe)
+      else if (tpe <:< TypeRepr.of[Tuple]) elements(tpe).flatMap(objectTypeValues)
+      else {
+        errors += s"the composition takes ObjectType[…] and ObjectType.sealedTrait[…] after the sources, or a tuple " +
+          s"of them, and ${tpe.name} is not one"
+        Nil
+      }
+
+    /** Each `ObjectType`: the SDL object type, and the Scala class that is that type. */
+    val explicitObjects = mutable.ListBuffer.empty[(String, TypeRepr)]
+
+    /** Each `ObjectType.sealedTrait`: the SDL union or interface, and the sealed type. */
+    val sealedTraits = mutable.ListBuffer.empty[(String, TypeRepr)]
+
+    objectTypeValues(objectTypes.asTerm.tpe.widen).foreach { tpe =>
+      val isObject = tpe <:< TypeRepr.of[ObjectType[?, ?]]
+      val owner    = if (isObject) TypeRepr.of[ObjectType].typeSymbol else TypeRepr.of[ObjectType.SealedTrait].typeSymbol
+      tpe.baseType(owner) match {
+        case AppliedType(_, List(ConstantType(StringConstant(name)), scala)) =>
+          (if (isObject) explicitObjects else sealedTraits) += (name -> scala.dealias)
+        case _                                                               =>
+          errors += s"the name of the SDL type must be a string literal, in ${tpe.name}"
+      }
+    }
+    explicitObjects.toList.groupBy { case (name, cls) => (name, cls.show) }.foreach { case ((name, cls), same) =>
+      if (same.size > 1) errors += s"the class $cls is given ${same.size} times as the SDL type $name; give it one time"
     }
 
     // ---- 1. read the sources from their types ----
@@ -241,6 +276,50 @@ object ComposeMacro {
       case _                      => Nil
     }
 
+    // ---- 4a. the cases of each sealed type: each case is the member of its name, where no binding of its own says
+    // another member. Each case must be a member, and each member must have a case.
+
+    /** The case classes of a sealed type, and of each sealed type inside it. */
+    def sealedCases(tpe: TypeRepr): List[TypeRepr] = tpe.typeSymbol.children.flatMap { child =>
+      if (child.flags.is(Flags.Sealed) && !child.flags.is(Flags.Case)) sealedCases(child.typeRef)
+      else List(child.typeRef)
+    }
+
+    // a case that is not a member has its message here, so not also where a resolver returns it
+    val notMembers    = mutable.Set.empty[String]
+    val bySealedTrait = sealedTraits.toList.flatMap { case (name, sealedType) =>
+      val written = s"ObjectType.sealedTrait[\"$name\", ${sealedType.name}]"
+      schema.types.get(name).filter(t => t.kind == TypeKind.UnionType || t.kind == TypeKind.InterfaceType) match {
+        case None        =>
+          errors += s"$written: the schema has no union or interface $name"
+          notMembers ++= sealedCases(sealedType).map(_.typeSymbol.fullName)
+          Nil
+        case Some(group) =>
+          val members  = possible(group)
+          val listed   = members.sorted.mkString(", ")
+          // each case, with the members that it is: what its own ObjectType says, or else the member of its name
+          val resolved = sealedCases(sealedType).map { cls =>
+            val own = explicitObjects.toList.collect { case (member, bound) if bound =:= cls => member }
+            (cls, if (own.nonEmpty) own else List(cls.typeSymbol.name), own.isEmpty)
+          }
+          resolved.foreach { case (cls, names, byName) =>
+            if (!names.exists(members.contains)) {
+              notMembers += cls.typeSymbol.fullName
+              errors += s"$written: the case ${cls.name} is not a member of $name ($listed)" +
+                (if (byName) s". Give ObjectType[\"<member>\", ${cls.name}] for it" else "")
+            }
+          }
+          val covered  = resolved.flatMap(_._2).toSet
+          members.filterNot(covered).sorted.foreach { member =>
+            errors += s"$written: the member $member of $name has no case in ${sealedType.name}"
+          }
+          resolved.collect { case (cls, names, true) if names.exists(members.contains) => names.head -> cls }
+      }
+    }
+
+    /** Each class that is an SDL object type, from each `ObjectType` and from each sealed type. */
+    val declaredObjects: List[(String, TypeRepr)] = explicitObjects.toList ++ bySealedTrait
+
     def render(ref: SdlRef): String = ref match {
       case SdlRef.Named(n)   => n
       case SdlRef.ListOf(o)  => s"[${render(o)}]"
@@ -253,7 +332,7 @@ object ComposeMacro {
     /** The classes that do not fit their SDL type. A resolver that reads such a class as its parent is not checked: the
       * class must change, so a message about the parent would be a second message for one mistake.
       */
-    val misfits = mutable.Set.empty[String]
+    val misfits = mutable.Set.from(notMembers)
 
     def unOption(tpe: TypeRepr): Option[TypeRepr] = tpe.dealias.asType match {
       case '[Option[a]] => Some(TypeRepr.of[a])
@@ -368,7 +447,13 @@ object ComposeMacro {
     def checkComposite(scala: TypeRepr, sdl: SdlTypeDef, at: String): Unit = {
       val symbol = scala.dealias.typeSymbol
       if (sdl.kind == TypeKind.ObjectType) {
-        if (!symbol.flags.is(Flags.Case)) {
+        // An ObjectType is optional here: the field says which SDL type the class is. A class with an ObjectType must
+        // be that SDL type.
+        val names = boundNames(scala)
+        if (names.nonEmpty && !names.contains(sdl.name)) {
+          if (misfits.add(symbol.fullName))
+            errors += s"$at: ${scala.name} is the object type ${names.mkString(" and ")}, but the SDL type here is ${sdl.name}"
+        } else if (!symbol.flags.is(Flags.Case)) {
           misfits += symbol.fullName
           errors += s"$at: ${scala.name} is not a case class, so its fields cannot be matched to the SDL type ${sdl.name}"
         } else
@@ -381,13 +466,6 @@ object ComposeMacro {
             case None                                           =>
               bound((sdl.name, symbol.fullName)) = (scala.dealias, sdl)
               val before = errors.size
-              // a class that says which type it is must say this one
-              typenameOf(scala).foreach {
-                case Right(name) if name == sdl.name => ()
-                case Right(name)                     =>
-                  errors += s"$at: ${scala.name}.__typename is \"$name\", but the SDL type here is ${sdl.name}"
-                case Left(message)                   => errors += s"$at: $message"
-              }
               sdl.fields.filterNot(_.fromExtension).foreach { field =>
                 fieldMember(scala, field.name) match {
                   case None         =>
@@ -398,41 +476,35 @@ object ComposeMacro {
               if (errors.size > before) misfits += symbol.fullName
           }
       } else
-        // A union or an interface: each class says which member it is with its `__typename`
+        // A union or an interface: the ObjectType of each class says which member it is
         cases(scala).foreach { cls =>
           val members = possible(sdl)
           val listed  = members.sorted.mkString(", ")
-          typenameOf(cls) match {
-            case Some(Right(member)) if members.contains(member) => checkComposite(cls, schema.types(member), at)
-            case Some(Right(member))                             =>
-              misfits += cls.typeSymbol.fullName
-              errors += s"$at: ${cls.name}.__typename is \"$member\", which is not a member of the SDL type ${sdl.name} ($listed)"
-            // one message for each class, not one for each place that returns it
-            case Some(Left(message))                             =>
-              if (misfits.add(cls.typeSymbol.fullName)) errors += s"$at: $message"
-            case None                                            =>
+          val names   = boundNames(cls)
+          names.filter(members.contains) match {
+            case List(member)         => checkComposite(cls, schema.types(member), at)
+            case Nil if names.isEmpty =>
               if (misfits.add(cls.typeSymbol.fullName))
-                errors += s"$at: ${cls.name} is a value of the SDL type ${sdl.name} ($listed), so it must say which member it is. Give it `def __typename: \"<member>\" = \"<member>\"`"
+                errors += s"$at: ${cls.name} has no ObjectType as a member of the SDL type ${sdl.name} ($listed). " +
+                  s"In the file that defines ${cls.typeSymbol.name}, write `ObjectType[\"<member>\", ${cls.name}]`, " +
+                  "and give it to the composition after the sources"
+            // one message for each class, not one for each place that returns it
+            case Nil                  =>
+              if (misfits.add(cls.typeSymbol.fullName))
+                errors += s"$at: ${cls.name} is the object type ${names.mkString(" and ")}, which is not a member of the SDL type ${sdl.name} ($listed)"
+            case several              =>
+              if (misfits.add(cls.typeSymbol.fullName))
+                errors += s"$at: ${cls.name} is the object types ${several.sorted.mkString(" and ")}, which are all members of the SDL type ${sdl.name}, so a value of ${cls.name} cannot tell which it is"
           }
         }
     }
 
-    /** The member of a union or an interface that a class says it is: the string literal type of its `__typename`. None
-      * when the class has no `__typename`.
-      */
-    def typenameOf(cls: TypeRepr): Option[Either[String, String]] =
-      fieldMember(cls, "__typename").map { member =>
-        cls.memberType(member).widenByName.widenTermRefByName.dealias match {
-          case ConstantType(StringConstant(name)) => Right(name)
-          case other                              =>
-            Left(
-              s"${cls.name}.__typename must have a string literal type, such as \"<member>\", but it is ${other.name}"
-            )
-        }
-      }
+    /** The SDL object types that an `ObjectType` says a class is. */
+    def boundNames(cls: TypeRepr): List[String] =
+      declaredObjects.collect { case (name, bound) if bound =:= cls.dealias => name }.distinct.sorted
 
     /** The classes that a Scala type can be: the parts of `A | B`, and the cases of a sealed type. */
-    def cases(tpe: TypeRepr): List[TypeRepr] = tpe.dealias match {
+    def cases(tpe: TypeRepr): List[TypeRepr]    = tpe.dealias match {
       case OrType(left, right) => cases(left) ++ cases(right)
       case other               =>
         val symbol = other.typeSymbol

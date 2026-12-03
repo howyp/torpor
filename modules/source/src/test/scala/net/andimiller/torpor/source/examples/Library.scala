@@ -3,7 +3,7 @@ package net.andimiller.torpor.source.examples
 import cats.data.NonEmptyList
 import cats.effect.IO
 import cats.syntax.all.*
-import net.andimiller.torpor.core.{FieldCoordinate, FieldError, HookError, InvalidInputException}
+import net.andimiller.torpor.core.{FieldCoordinate, FieldError, HookError, InvalidInputException, ObjectType}
 import net.andimiller.torpor.macros.schema
 import net.andimiller.torpor.source.{Source, Torpor, resolver}
 
@@ -19,26 +19,27 @@ object Library {
   }
 
   final case class Branch(id: String, name: String) {
-    def __typename: "Branch" = "Branch"
-    def held: Held           = Held(List(id))
+    def held: Held = Held(List(id))
   }
 
   final case class BranchSet(branches: List[Branch]) {
-    def __typename: "BranchSet" = "BranchSet"
-    def held: Held              = Held(branches.map(_.id).distinct)
+    def held: Held = Held(branches.map(_.id).distinct)
   }
 
-  final case class Book(id: String, title: String) {
-    def __typename: "Book" = "Book"
-  }
+  final case class Book(id: String, title: String)
 
-  // The names of these two classes are not the names of the members, and `__typename` says which member each is.
-  final case class OnLoan(book: String, held: Held) {
-    def __typename: "Loan" = "Loan"
-  }
-  final case class Missing(missing: List[String])   {
-    def __typename: "NotHeld" = "NotHeld"
-  }
+  // Branch, BranchSet and Book are values of interfaces, and OnLoan and Missing of a union whose members have other
+  // names. Each ObjectType says which member a class is.
+  final case class OnLoan(book: String, held: Held)
+  final case class Missing(missing: List[String])
+
+  val objects = (
+    ObjectType["Branch", Branch],
+    ObjectType["BranchSet", BranchSet],
+    ObjectType["Book", Book],
+    ObjectType["Loan", OnLoan],
+    ObjectType["NotHeld", Missing]
+  )
 
   /** A Scala union type. It needs no encoder. */
   type LoanResult = OnLoan | Missing
@@ -228,8 +229,8 @@ object Library {
     }
   )
 
-  // `OnLoan` and `Missing` are returned only as a `LoanResult`, and their names are not the names of its members
+  // `OnLoan` and `Missing` are returned only as a `LoanResult`, and their ObjectType values say which member each is
   def torpor(backend: Backend): Torpor[IO] =
-    Torpor[IO]((Branches(backend), Loans(backend)))
+    Torpor[IO]((Branches(backend), Loans(backend)), objects)
       .withErrors(errors)
 }

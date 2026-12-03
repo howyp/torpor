@@ -10,9 +10,9 @@ You write the schema as SDL, and the compiler checks it against your resolvers. 
     - [The schema is the contract](#the-schema-is-the-contract)
     - [Sources implement the schema with Resolvers](#sources-implement-the-schema-with-resolvers)
     - [Sources can be composed, with built-in batching](#sources-can-be-composed-with-built-in-batching)
+    - [An object type says which member a class is](#an-object-type-says-which-member-a-class-is)
     - [The compiler checks the composition](#the-compiler-checks-the-composition)
     - [Arguments have the types of the SDL](#arguments-have-the-types-of-the-sdl)
-    - [A class says which member it is](#a-class-says-which-member-it-is)
     - [A plan is data](#a-plan-is-data)
     - [A run can outlive the request](#a-run-can-outlive-the-request)
     - [Errors are values](#errors-are-values)
@@ -43,7 +43,7 @@ import cats.effect.IO
 import cats.effect.unsafe.implicits.global
 import io.circe.{Codec, Encoder, Json}
 import java.time.LocalDate
-import net.andimiller.torpor.core.{Binding, Bindings, FieldError, HookError, Step}
+import net.andimiller.torpor.core.{Binding, Bindings, FieldError, HookError, ObjectType, Step}
 import net.andimiller.torpor.macros.schema
 import net.andimiller.torpor.snapshot.{RunId, SnapshotStore}
 import net.andimiller.torpor.source.{Source, Torpor, resolver}
@@ -167,6 +167,45 @@ val torpor =
   Torpor[IO]((petsSource, ownersSource))
 ```
 
+### An object type says which member a class is
+
+Where the type of a field is an object type, a class needs nothing more: the composition checks the fields of the class against that type. Where the type of a field is a union or an interface, the response must say which member each value is. Torpor does not look at the name of a class for this. `ObjectType["Reservation", OnHold]` says that the class `OnHold` is the SDL object type `Reservation`. The composition takes these values after the sources: one value, or a tuple of them.
+
+`ObjectType.sealedTrait["Lending", LendingState]` says that a sealed type is an SDL union or interface, and that each case is the member of the same name. For a case whose name is not the name of its member, give an `ObjectType` too. The composition checks that each case is a member, and that each member has a case.
+
+```scala mdoc:silent
+// Define a union of two object types
+val lending = schema.definition("""
+  type Loan { book: String! }
+  type Reservation { position: Int! }
+  union Lending = Loan | Reservation
+  extend type Query { lending(book: String!): Lending }
+  """)
+
+// The cases of a sealed type, and their object types, in one file
+sealed trait LendingState
+final case class Loan(book: String) extends LendingState
+final case class OnHold(position: Int) extends LendingState
+
+val lendingTypes = (
+  ObjectType.sealedTrait["Lending", LendingState], // The union, and each case by its name
+  ObjectType["Reservation", OnHold]                // A case with a different name
+)
+
+// A resolver can return the sealed type, or a Scala union type such as 'Loan | OnHold'
+val lendingSource = Source[IO]("lending", lending)(
+  resolver.root[IO](lending.Query.lending)(args => IO.pure(Option[LendingState](Loan(args.book))))
+)
+
+val lendingServer = Torpor[IO](lendingSource, lendingTypes)
+```
+
+Write each `ObjectType` in the file that defines its class. It records a digest of that file in its type, so each change to the class changes its type, and the compiler checks the composition again, also in an incremental build. An `ObjectType` in another file does not compile, for a class of the same module. A class of another module or of a library can have its `ObjectType` anywhere.
+
+A class that a resolver returns only as an object type can also have an `ObjectType`, which must name that object type. Without one, an incremental build can miss a change to the fields of a class in another file. A full build finds it.
+
+An `ObjectType` is not a binding. It reads and writes nothing, and it goes to the composition, not to a fragment. The composition is where Torpor checks what each resolver returns, against the merged schema: a member of a union, or an implementer of an interface, can be in another fragment. Each value of a union or an interface is the member that the `ObjectType` of its class names, so one class cannot be two members of one union or interface.
+
 ### The compiler checks the composition
 
 `Torpor[IO]((…))` merges the fragments and checks them against the resolvers when your code compiles. Everything that depends only on the SDL and the resolvers is checked there, and is not checked again when the service starts or when a request arrives. Each of these is a compile error, with one message for each mistake:
@@ -179,7 +218,9 @@ val torpor =
 - A result field of a bound type does not have the bound Scala type.
 - A result field of a built-in scalar has a Scala type that is not its own and has no result binding, such as a `Long` for an `Int`.
 - A result field of an enum with no binding is a `String`, not one of the values of the enum.
-- A class that a resolver returns as a union or an interface has no `__typename`, or its `__typename` does not name a member.
+- A class that a resolver returns as a union or an interface has no `ObjectType`, or its `ObjectType` names no member, or two members.
+- A class with an `ObjectType` is returned where the field has a different object type.
+- A sealed type in `ObjectType.sealedTrait` has a case that is not a member, or the union or interface has a member with no case.
 
 A request is checked at runtime, because it comes from a client: Torpor validates each query against the schema before it makes a plan.
 
@@ -277,36 +318,6 @@ val pets = schema
   extend type Query { pets(page: Paging): [Pet!]! }
   """)
 ```
-
-### A class says which member it is
-
-Where the type of a field is a union or an interface, the response must say which member each value is. Torpor does not look at the name of a class for this. Each class that a resolver returns there has a `__typename`, and its type is the string literal of the member. Torpor reads it as it reads the other fields, and checks the class against that member when your code compiles.
-
-```scala mdoc:silent
-// Define a union of two object types
-val lending = schema.definition("""
-  type Loan { book: String! }
-  type Reservation { position: Int! }
-  union Lending = Loan | Reservation
-  extend type Query { lending(book: String!): Lending }
-  """)
-
-// Each class says which member it is. The names of the classes do not matter.
-sealed trait LendingState
-final case class OnLoan(book: String) extends LendingState {
-  def __typename: "Loan" = "Loan"
-}
-final case class OnHold(position: Int) extends LendingState {
-  def __typename: "Reservation" = "Reservation"
-}
-
-// A resolver can return the sealed type, or a Scala union type such as 'OnLoan | OnHold'
-val lendingSource = Source[IO]("lending", lending)(
-  resolver.root[IO](lending.Query.lending)(args => IO.pure(Option[LendingState](OnLoan(args.book))))
-)
-```
-
-Write `__typename` as a `def` in the body of the class, not as a parameter, so that a codec of the class does not write it. A class with a `__typename` is that type in all positions: it does not compile where the field has a different object type.
 
 ### A plan is data
 
@@ -684,7 +695,7 @@ These features work now:
 | Bindings | `Binding.scalar`, `Binding.enumeration` and `Binding.input` give an SDL type a Scala type, with its codec. `Binding.result` gives a built-in scalar one more Scala type for its result fields. Each fragment takes the `Bindings` of the application, and the sources must agree on each binding. A bound type is checked and written on output. |
 | Planner | A query becomes a graph of batch calls. The plan has literal argument values only. |
 | Batched arguments | The arguments of each field come to the batch function one time for each set of arguments |
-| Unions and interfaces | Fragments with type conditions, and `__typename` in all positions. Each class says which member it is with a `__typename` of a string literal type. A resolver can return a sealed type or a Scala union type, such as `Cat \| Dog`. |
+| Unions and interfaces | Fragments with type conditions, and `__typename` in all positions. The `ObjectType` of each class says which member it is. A resolver can return a sealed type or a Scala union type, such as `Cat \| Dog`. |
 | Null bubbling | A null in a non-null field moves up to the nearest nullable parent. The error keeps the path of the field. |
 | Executor | One call for each node. A node starts when the node that gives its keys is done. Values stay Scala values between resolvers. Errors are values, with response paths. |
 | Errors | `withErrors`: one function gives each failure its message and code |
@@ -757,6 +768,7 @@ This documentation uses each term below with one meaning only.
 | batch | All the different keys for one node, given to the resolver in one call |
 | compose | To put sources together with `Torpor[IO]((…))`. The compiler checks the merged schema against the resolvers. |
 | binding | A value that says which Scala type an SDL scalar, enum or input object is, with the code that reads and writes it. Each fragment takes the bindings of the application. |
+| object type | `ObjectType["Loan", OnLoan]`: a value that says which SDL object type a class is. The composition takes it, and uses it to tell the member of a union or an interface. |
 | merged schema | The one schema that Torpor makes from all the fragments |
 | golden file | The merged schema in one `.graphqls` file, written by a test |
 | plan | The graph of dependencies that Torpor makes from a valid request |

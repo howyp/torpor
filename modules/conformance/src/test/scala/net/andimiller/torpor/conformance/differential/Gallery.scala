@@ -2,6 +2,7 @@ package net.andimiller.torpor.conformance.differential
 
 import cats.data.NonEmptyList
 import cats.effect.IO
+import net.andimiller.torpor.core.ObjectType
 import net.andimiller.torpor.macros.schema
 import net.andimiller.torpor.source.{Source, Torpor, resolver}
 
@@ -100,9 +101,7 @@ object Gallery {
       curatorId: String
   )
 
-  final case class Artist(id: String, name: String, born: Option[Int], mentorId: Option[String]) {
-    def __typename: "Artist" = "Artist"
-  }
+  final case class Artist(id: String, name: String, born: Option[Int], mentorId: Option[String])
 
   final case class Painting(
       id: String,
@@ -112,9 +111,7 @@ object Gallery {
       height: Double,
       artistId: String,
       roomId: Option[String]
-  ) {
-    def __typename: "Painting" = "Painting"
-  }
+  )
 
   final case class Sculpture(
       id: String,
@@ -123,11 +120,12 @@ object Gallery {
       weight: Option[Double],
       artistId: Option[String],
       roomId: Option[String]
-  ) {
-    def __typename: "Sculpture" = "Sculpture"
-  }
+  )
 
   type Exhibit = Painting | Sculpture
+
+  // `Exhibit` and `Featured` are an interface and a union, so each class that they return says which member it is
+  val objectTypes = (ObjectType["Artist", Artist], ObjectType["Painting", Painting], ObjectType["Sculpture", Sculpture])
 
   // a1 and a2 are the mentor of each other. a3 has no mentor.
   val artists: List[Artist] = List(
@@ -266,6 +264,7 @@ object Gallery {
           .optionalKey((artist: Artist) => artist.mentorId)
           .batch((_, keys: NonEmptyList[String]) => artistsOf(keys))
       )
-    )
+    ),
+    objectTypes
   )
 }

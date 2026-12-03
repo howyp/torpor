@@ -286,19 +286,27 @@ object Torpor {
     * if a field does not have exactly one resolver in the source that declares it, if a result does not fit its SDL
     * type, or if a key function reads a Scala type that is not the type that another source returns for its parent.
     *
-    * A class that a resolver returns as a union or an interface says which member it is with a `__typename` of a string
-    * literal type: `def __typename: "Loan" = "Loan"`.
+    * `objectTypes` says which member of a union or an interface each class is that a resolver returns there:
+    * `ObjectType["Loan", OnLoan]` or `ObjectType.sealedTrait["Lending", LendingState]`, each written in the file that
+    * defines its class, or a tuple of them. A class that a resolver returns as an object type needs no `ObjectType`.
+    * With one, an incremental build checks the composition again after a change to the class.
     */
-  inline def apply[F[_]](inline sources: Matchable)(using
+  inline def apply[F[_]](
+      inline sources: Matchable,
+      inline objectTypes: Tuple | ObjectType[?, ?] | ObjectType.SealedTrait[?, ?] = EmptyTuple
+  )(using
       concurrent: Concurrent[F]
   ): Torpor[F] =
-    ${ ComposeMacro.plain[F]('sources, 'concurrent) }
+    ${ ComposeMacro.plain[F]('sources, 'objectTypes, 'concurrent) }
 
   /** The same, for a server whose runs can suspend. It also does not compile if a result type has no codec. */
-  inline def durable[F[_]](inline sources: Matchable)(using
+  inline def durable[F[_]](
+      inline sources: Matchable,
+      inline objectTypes: Tuple | ObjectType[?, ?] | ObjectType.SealedTrait[?, ?] = EmptyTuple
+  )(using
       concurrent: Concurrent[F]
   ): DurableTorpor[F] =
-    ${ ComposeMacro.durable[F]('sources, 'concurrent) }
+    ${ ComposeMacro.durable[F]('sources, 'objectTypes, 'concurrent) }
 
   /** Everything that a server holds. The compose macro gives what makes the first six; the `with…` methods set the
     * others.

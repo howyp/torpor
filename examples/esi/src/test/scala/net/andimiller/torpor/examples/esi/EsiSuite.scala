@@ -103,6 +103,38 @@ final class EsiSuite extends munit.CatsEffectSuite {
       case Right(io)   => io
     }
 
+  test("a union says which member each value is, by the ObjectType of its class") {
+    val esi = fake()
+    run(
+      esi,
+      "{ characters(ids: [1001, 1002]) { name groups { __typename ... on Corporation { ticker } ... on Alliance { name } } } }"
+    ).map { response =>
+      assertEquals(
+        response.data,
+        io.circe.parser
+          .parse(
+            """{"characters":[
+              |{"name":"Rex","groups":[{"__typename":"Corporation","ticker":"HEDGE"},{"__typename":"Alliance","name":"The Prickle"}]},
+              |{"name":"Mochi","groups":[{"__typename":"Corporation","ticker":"MOCHI"}]}]}""".stripMargin
+          )
+          .fold(e => fail(e.message), identity)
+      )
+      assertEquals(esi.corporationCalls.get, 1, "one corporations call for both characters")
+      assertEquals(esi.allianceCalls.get, 1, "one alliances call for the one alliance")
+    }
+  }
+
+  test("without the ObjectType of its members, the union does not compile") {
+    val errors = compileErrors(
+      "Torpor[IO]((EsiGraphQL.universeSource(fake()), EsiGraphQL.charactersSource(fake()), EsiGraphQL.routesSource(fake())))"
+    )
+    assert(
+      errors.contains("EsiCorporation has no ObjectType as a member of the SDL type Group (Alliance, Corporation)"),
+      errors
+    )
+    assert(errors.contains("EsiAlliance has no ObjectType as a member of the SDL type Group"), errors)
+  }
+
   test("lookup by id") {
     val esi = fake()
     run(esi, "{ character(id: 1001) { id name } }").map { response =>
@@ -304,7 +336,8 @@ final class EsiSuite extends munit.CatsEffectSuite {
     // `universe` extends types `characters` defines, but it is listed first here
     val reversed =
       Torpor[IO](
-        (EsiGraphQL.routesSource(esi), EsiGraphQL.universeSource(esi), EsiGraphQL.charactersSource(esi))
+        (EsiGraphQL.routesSource(esi), EsiGraphQL.universeSource(esi), EsiGraphQL.charactersSource(esi)),
+        EsiGraphQL.groups
       )
 
     reversed.query("{ character(id: 1001) { corporation { alliance { name } } } }") match {

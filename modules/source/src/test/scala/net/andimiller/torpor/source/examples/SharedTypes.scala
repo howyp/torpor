@@ -1,6 +1,7 @@
 package net.andimiller.torpor.source.examples
 
 import cats.effect.IO
+import net.andimiller.torpor.core.ObjectType
 import net.andimiller.torpor.macros.schema
 import net.andimiller.torpor.source.{Source, Torpor, resolver}
 
@@ -24,6 +25,9 @@ object SharedTypes {
   // a result field of an enum has the type that the fragment gives the enum: one of its values
   final case class Thing(size: Int, colour: things.Colour)
 
+  // Optional for an object type: with it, an incremental build compiles the composition again when Thing changes
+  val thing = ObjectType["Thing", Thing]
+
   val all = List(Thing(1, "RED"), Thing(5, "BLUE"), Thing(9, "RED"))
 
   // `things.Range` and `things.Colour` name the types of the other fragment, as this fragment's arguments read them
@@ -41,6 +45,7 @@ object SharedTypes {
           )
         }
       )
-    )
+    ),
+    thing
   )
 }

@@ -6,7 +6,7 @@ import cats.syntax.all._
 import com.comcast.ip4s.*
 import net.andimiller.torpor.examples.esi.client.*
 import net.andimiller.torpor.http.TorporHttp
-import net.andimiller.torpor.core.{Binding, Bindings}
+import net.andimiller.torpor.core.{Binding, Bindings, ObjectType}
 import net.andimiller.torpor.macros.schema
 import net.andimiller.torpor.source.*
 import org.http4s.ember.client.EmberClientBuilder
@@ -69,14 +69,15 @@ object EsiGraphQL {
       .definition("""type Corporation { id: ID! name: String! ticker: String! }
       |type Alliance { id: ID! name: String! ticker: String! }
       |type Region { id: ID! name: String! }
-      |extend type Character { corporation: Corporation! }
+      |union Group = Corporation | Alliance
+      |extend type Character { corporation: Corporation! groups: [Group!]! }
       |extend type Corporation { alliance: Alliance }
       |extend type SolarSystem { constellation: Constellation! }
       |extend type Constellation { region: Region! }
       |""".stripMargin)
 
   /** Hydrates `Character.corporation` from each character's `corporationId`, `Corporation.alliance` likewise, and the
-    * route's systems down to their region.
+    * route's systems down to their region. `Character.groups` is the corporation of a character, and then its alliance.
     */
   def universeSource(api: EsiApi[IO]) =
     Source[IO]("universe", universe)(
@@ -85,6 +86,21 @@ object EsiGraphQL {
         .field[IO](universe.Character.corporation)
         .key((character: EsiCharacter) => character.corporationId)
         .batch((_, ids: NonEmptyList[Long]) => api.corporations(ids)),
+      // each value of the union `Group` is an `EsiCorporation` or an `EsiAlliance`: see `groups` below
+      resolver
+        .field[IO](universe.Character.groups)
+        .key((character: EsiCharacter) => character.corporationId)
+        .batch { (_, ids: NonEmptyList[Long]) =>
+          for {
+            corporations <- api.corporations(ids)
+            allianceIds   = corporations.values.flatMap(_.allianceId).toList.distinct
+            alliances    <- NonEmptyList.fromList(allianceIds).fold(IO.pure(Map.empty[Long, EsiAlliance]))(api.alliances)
+          } yield corporations.map { case (id, corporation) =>
+            id -> (corporation :: corporation.allianceId
+              .flatMap(alliances.get)
+              .toList: List[EsiCorporation | EsiAlliance])
+          }
+        },
       // ESI gives a corporation zero or one alliance: an optional key resolves to null, never to an error
       resolver
         .field[IO](universe.Corporation.alliance)
@@ -131,9 +147,20 @@ object EsiGraphQL {
       }
     )
 
-  /** The sources, composed in any order. This compiles, or the sources are wrong: no step at startup can fail. */
+  // `Group` is a union, so the response says which member each value is. Torpor does not use the name of a class for
+  // this: an ObjectType says which member each class is. The classes are of the ESI client, in another module, so
+  // their ObjectType values can be here. A class that a resolver returns only as an object type, such as `EsiCharacter` or
+  // `EsiRegion`, needs no ObjectType: its fields are checked against the SDL type.
+  val groups = (
+    ObjectType["Corporation", EsiCorporation],
+    ObjectType["Alliance", EsiAlliance]
+  )
+
+  /** The sources, composed in any order, and the object types of the union members. This compiles, or the sources are
+    * wrong: no step at startup can fail.
+    */
   def server(api: EsiApi[IO]): Torpor[IO] =
-    Torpor[IO]((universeSource(api), charactersSource(api), routesSource(api)))
+    Torpor[IO]((universeSource(api), charactersSource(api), routesSource(api)), groups)
 }
 
 /** `sbt "esi/run"`, then POST to http://localhost:8080/graphql:

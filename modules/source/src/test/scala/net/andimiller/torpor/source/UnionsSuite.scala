@@ -4,20 +4,19 @@ import cats.data.NonEmptyList
 import cats.effect.IO
 import io.circe.Json
 import io.circe.parser.parse
+import net.andimiller.torpor.core.ObjectType
 import net.andimiller.torpor.macros.schema
 import net.andimiller.torpor.source.{Source, Torpor, resolver}
 
 object UnionsFixture {
 
-  // the name of each class is the name of its member
+  // the name of each class is the name of its member, so the sealed trait binds them all
   sealed trait Expression
-  final case class Leaf(value: String)           extends Expression {
-    def __typename: "Leaf" = "Leaf"
-  }
-  final case class And(values: List[Expression]) extends Expression {
-    def __typename: "And" = "And"
-  }
+  final case class Leaf(value: String)           extends Expression
+  final case class And(values: List[Expression]) extends Expression
   final case class Plain(id: String)
+
+  val expressionObjects = (ObjectType.sealedTrait["Expression", Expression], ObjectType["Plain", Plain])
 
   val expression: Expression = And(List(Leaf("a"), Leaf("b")))
 
@@ -35,7 +34,8 @@ object UnionsFixture {
         resolver.root[IO](sdl.Query.expression)(_ => IO.pure(Option(expression))),
         resolver.root[IO](sdl.Query.plain)(_ => IO.pure(Option(Plain("p1"))))
       )
-    )
+    ),
+    expressionObjects
   )
 
   val extendedSdl = schema.definition("""
@@ -55,16 +55,15 @@ object UnionsFixture {
           .key((and: And) => and.values.size)
           .batch((_, keys: NonEmptyList[Int]) => IO.pure(keys.toList.map(size => size -> size).toMap))
       )
-    )
+    ),
+    expressionObjects
   )
 
   sealed trait Entry
-  final case class File(name: String, size: Int) extends Entry {
-    def __typename: "File" = "File"
-  }
-  final case class Folder(name: String)          extends Entry {
-    def __typename: "Folder" = "Folder"
-  }
+  final case class File(name: String, size: Int) extends Entry
+  final case class Folder(name: String)          extends Entry
+
+  val entryObjects = ObjectType.sealedTrait["Entry", Entry]
 
   // `size` is a resolver on Folder and a value on File. The definition of the interface cannot say that.
   val filesSdl = schema.definition("""
@@ -84,19 +83,16 @@ object UnionsFixture {
           .key((folder: Folder) => folder.name)
           .batch((_, keys: NonEmptyList[String]) => IO.pure(keys.toList.map(_ -> 7).toMap))
       )
-    )
+    ),
+    entryObjects
   )
 
   sealed trait Animal
-  final case class Cat(name: String)                  extends Animal {
-    def __typename: "Cat" = "Cat"
-  }
-  final case class Dog(name: String)                  extends Animal {
-    def __typename: "Dog" = "Dog"
-  }
-  final case class Fish(name: String, keeper: String) extends Animal {
-    def __typename: "Fish" = "Fish"
-  }
+  final case class Cat(name: String)                  extends Animal
+  final case class Dog(name: String)                  extends Animal
+  final case class Fish(name: String, keeper: String) extends Animal
+
+  val animalObjects = ObjectType.sealedTrait["Animal", Animal]
 
   // `keeper` is added to the interface and to Cat and Dog, so one resolver serves them. Fish holds it as a value.
   val animalsSdl = schema.definition("""
@@ -137,7 +133,8 @@ object UnionsFixture {
               .as(keys.toList.map(key => key -> s"${args.prefix.getOrElse("")}keeper of $key").toMap)
           }
       )
-    )
+    ),
+    animalObjects
   )
 
   // what every item has, in one value that each class exports: the fields of `Item` are members, not case fields. A
@@ -147,13 +144,12 @@ object UnionsFixture {
     val common: Common
     export common.{id, title}
   }
-  final case class Book(common: Common, pages: Int) extends Item {
-    def __typename: "Book" = "Book"
-  }
+  final case class Book(common: Common, pages: Int) extends Item
   final case class Film(common: Common)             extends Item {
-    def __typename: "Film" = "Film"
-    def minutes: Int       = 90
+    def minutes: Int = 90
   }
+
+  val itemObjects = ObjectType.sealedTrait["Item", Item]
 
   val itemsSdl = schema.definition("""
     interface Item { id: ID! title: String! }
@@ -167,18 +163,18 @@ object UnionsFixture {
       resolver.root[IO](itemsSdl.Query.items)(_ =>
         IO.pure(List[Item](Book(Common("b1", "Dune"), 412), Film(Common("f1", "Alien"))))
       )
-    )
+    ),
+    itemObjects
   )
 
-  /** Each class has the name of the other member. Only `__typename` says which member a value is. */
+  /** Each class has the name of the other member. Only its ObjectType says which member a value is. */
   object Swapped {
     sealed trait Pet
-    final case class Cat(name: String, barks: Boolean) extends Pet {
-      def __typename: "Dog" = "Dog"
-    }
-    final case class Dog(name: String, lives: Int)     extends Pet {
-      def __typename: "Cat" = "Cat"
-    }
+    final case class Cat(name: String, barks: Boolean) extends Pet
+    final case class Dog(name: String, lives: Int)     extends Pet
+
+    // each ObjectType names the other member
+    val objects = (ObjectType["Dog", Cat], ObjectType["Cat", Dog])
 
     val sdl = schema.definition("""
       interface Pet { name: String! }
@@ -195,7 +191,8 @@ object UnionsFixture {
           resolver.root[IO](sdl.Query.favourite)(_ => IO.pure(Option[Pet](Dog("tom", lives = 9)))),
           resolver.root[IO](sdl.Query.dog)(_ => IO.pure(Cat("rex", barks = true)))
         )
-      )
+      ),
+      objects
     )
   }
 }
@@ -295,7 +292,7 @@ final class UnionsSuite extends munit.CatsEffectSuite {
 
   private def json(text: String): Json = parse(text).fold(e => fail(e.message), identity)
 
-  test("only __typename says which member a value is, not the name of its class") {
+  test("only the ObjectType says which member a value is, not the name of its class") {
     val query = """{
       pets { __typename name ... on Dog { barks } ... on Cat { lives } }
       favourite { __typename ... on Dog { barks } ... on Cat { lives } }
