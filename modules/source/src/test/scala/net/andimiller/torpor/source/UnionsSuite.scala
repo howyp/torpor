@@ -2,16 +2,21 @@ package net.andimiller.torpor.source
 
 import cats.data.NonEmptyList
 import cats.effect.IO
+import io.circe.Json
+import io.circe.parser.parse
+import net.andimiller.torpor.core.ObjectType
 import net.andimiller.torpor.macros.schema
 import net.andimiller.torpor.source.{Source, Torpor, resolver}
 
 object UnionsFixture {
 
-  // the name of each class is the name of its member, so no value carries `__typename`
+  // the name of each class is the name of its member, so the sealed trait binds them all
   sealed trait Expression
   final case class Leaf(value: String)           extends Expression
   final case class And(values: List[Expression]) extends Expression
   final case class Plain(id: String)
+
+  val expressionObjects = (ObjectType.sealedTrait["Expression", Expression], ObjectType["Plain", Plain])
 
   val expression: Expression = And(List(Leaf("a"), Leaf("b")))
 
@@ -29,7 +34,8 @@ object UnionsFixture {
         resolver.root[IO](sdl.Query.expression)(_ => IO.pure(Option(expression))),
         resolver.root[IO](sdl.Query.plain)(_ => IO.pure(Option(Plain("p1"))))
       )
-    )
+    ),
+    expressionObjects
   )
 
   val extendedSdl = schema.definition("""
@@ -49,12 +55,15 @@ object UnionsFixture {
           .key((and: And) => and.values.size)
           .batch((_, keys: NonEmptyList[Int]) => IO.pure(keys.toList.map(size => size -> size).toMap))
       )
-    )
+    ),
+    expressionObjects
   )
 
   sealed trait Entry
   final case class File(name: String, size: Int) extends Entry
   final case class Folder(name: String)          extends Entry
+
+  val entryObjects = ObjectType.sealedTrait["Entry", Entry]
 
   // `size` is a resolver on Folder and a value on File. The definition of the interface cannot say that.
   val filesSdl = schema.definition("""
@@ -74,13 +83,16 @@ object UnionsFixture {
           .key((folder: Folder) => folder.name)
           .batch((_, keys: NonEmptyList[String]) => IO.pure(keys.toList.map(_ -> 7).toMap))
       )
-    )
+    ),
+    entryObjects
   )
 
   sealed trait Animal
   final case class Cat(name: String)                  extends Animal
   final case class Dog(name: String)                  extends Animal
   final case class Fish(name: String, keeper: String) extends Animal
+
+  val animalObjects = ObjectType.sealedTrait["Animal", Animal]
 
   // `keeper` is added to the interface and to Cat and Dog, so one resolver serves them. Fish holds it as a value.
   val animalsSdl = schema.definition("""
@@ -121,7 +133,8 @@ object UnionsFixture {
               .as(keys.toList.map(key => key -> s"${args.prefix.getOrElse("")}keeper of $key").toMap)
           }
       )
-    )
+    ),
+    animalObjects
   )
 
   // what every item has, in one value that each class exports: the fields of `Item` are members, not case fields. A
@@ -136,6 +149,8 @@ object UnionsFixture {
     def minutes: Int = 90
   }
 
+  val itemObjects = ObjectType.sealedTrait["Item", Item]
+
   val itemsSdl = schema.definition("""
     interface Item { id: ID! title: String! }
     type Book implements Item { id: ID! title: String! pages: Int! }
@@ -148,8 +163,38 @@ object UnionsFixture {
       resolver.root[IO](itemsSdl.Query.items)(_ =>
         IO.pure(List[Item](Book(Common("b1", "Dune"), 412), Film(Common("f1", "Alien"))))
       )
-    )
+    ),
+    itemObjects
   )
+
+  /** Each class has the name of the other member. Only its ObjectType says which member a value is. */
+  object Swapped {
+    sealed trait Pet
+    final case class Cat(name: String, barks: Boolean) extends Pet
+    final case class Dog(name: String, lives: Int)     extends Pet
+
+    // each ObjectType names the other member
+    val objects = (ObjectType["Dog", Cat], ObjectType["Cat", Dog])
+
+    val sdl = schema.definition("""
+      interface Pet { name: String! }
+      type Dog implements Pet { name: String! barks: Boolean! }
+      type Cat implements Pet { name: String! lives: Int! }
+      union Favourite = Dog | Cat
+      extend type Query { pets: [Pet!]! favourite: Favourite dog: Dog! }
+      """)
+
+    val pets: Torpor[IO] = Torpor[IO](
+      Source[IO]("pets", sdl)(
+        (
+          resolver.root[IO](sdl.Query.pets)(_ => IO.pure(List[Pet](Cat("rex", barks = true), Dog("tom", lives = 9)))),
+          resolver.root[IO](sdl.Query.favourite)(_ => IO.pure(Option[Pet](Dog("tom", lives = 9)))),
+          resolver.root[IO](sdl.Query.dog)(_ => IO.pure(Cat("rex", barks = true)))
+        )
+      ),
+      objects
+    )
+  }
 }
 
 /** Unions and interfaces: a fragment on a member, `__typename` at each level, and a union inside a union. */
@@ -242,6 +287,25 @@ final class UnionsSuite extends munit.CatsEffectSuite {
       val entries = response.data.hcursor.downField("entries").values.map(_.toList).getOrElse(Nil)
       assertEquals(entries.flatMap(_.hcursor.get[String]("__typename").toOption), List("File", "Folder"))
       assertEquals(entries.flatMap(_.hcursor.get[Int]("size").toOption), List(1, 7))
+    }
+  }
+
+  private def json(text: String): Json = parse(text).fold(e => fail(e.message), identity)
+
+  test("only the ObjectType says which member a value is, not the name of its class") {
+    val query = """{
+      pets { __typename name ... on Dog { barks } ... on Cat { lives } }
+      favourite { __typename ... on Dog { barks } ... on Cat { lives } }
+      dog { __typename barks }
+    }"""
+    Run(Swapped.pets, query).map { response =>
+      assertEquals(
+        response.toJson,
+        json("""{"data":{
+          "pets":[{"__typename":"Dog","name":"rex","barks":true},{"__typename":"Cat","name":"tom","lives":9}],
+          "favourite":{"__typename":"Cat","lives":9},
+          "dog":{"__typename":"Dog","barks":true}}}""")
+      )
     }
   }
 }

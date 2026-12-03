@@ -2,7 +2,7 @@ package net.andimiller.torpor.source.examples
 
 import cats.data.NonEmptyList
 import cats.effect.IO
-import net.andimiller.torpor.core.Member
+import net.andimiller.torpor.core.ObjectType
 import net.andimiller.torpor.macros.schema
 import net.andimiller.torpor.source.{Source, Torpor, resolver}
 
@@ -84,22 +84,64 @@ object Bad {
       .batch((_, ids: NonEmptyList[String]) => IO.pure(Map.empty[String, Int]))
   )
 
-  // a union whose two members are the same class at runtime
-  val boxes            = schema.definition("""
+  // a class that is one object type, returned as another
+  val boxes     = schema.definition("""
     type IntBox { value: Int! }
     type TextBox { value: String! }
-    union AnyBox = IntBox | TextBox
-    extend type Query { ints: IntBox! texts: TextBox! any: AnyBox }
+    extend type Query { ints: IntBox! texts: TextBox! }
     """)
   final case class Wrapper[A](value: A)
-  val sameClassInUnion = Source[IO]("boxes", boxes)(
+  val otherType = Source[IO]("boxes", boxes)(
     resolver.root[IO](boxes.Query.ints)(_ => IO.pure(Wrapper(1))),
-    resolver.root[IO](boxes.Query.texts)(_ => IO.pure(Wrapper("a"))),
-    resolver.root[IO](boxes.Query.any)(_ => IO.pure(Option.empty[Wrapper[Int]]))
+    resolver.root[IO](boxes.Query.texts)(_ => IO.pure(Wrapper(2)))
   )
 
+  // classes that are values of a union, with no ObjectType, one that is not a member, or two members
+  val shapes       = schema.definition("""
+    type Square { side: Int! }
+    type Circle { radius: Int! }
+    union Shape = Square | Circle
+    extend type Query { shape: Shape }
+    """)
+  final case class Square(side: Int)
+  final case class Circle(radius: Int)
+  final case class Triangle(side: Int)
+  final case class Ring(radius: Int)
+  val noObjectType = Source[IO]("shapes", shapes)(
+    resolver.root[IO](shapes.Query.shape)(_ => IO.pure(Option.empty[Square | Circle]))
+  )
+  val notAMember   = Source[IO]("shapes", shapes)(
+    resolver.root[IO](shapes.Query.shape)(_ => IO.pure(Option.empty[Circle | Triangle]))
+  )
+  val twoMembers   = Source[IO]("shapes", shapes)(
+    resolver.root[IO](shapes.Query.shape)(_ => IO.pure(Option.empty[Ring]))
+  )
+  def shapesOf[A]  = Source[IO]("shapes", shapes)(resolver.root[IO](shapes.Query.shape)(_ => IO.pure(Option.empty[A])))
+
+  // sealed types for the union Shape: a member with no case, a case that is not a member, a type that is not a union,
+  // and a case with another name that its own ObjectType names
+  object NoCircle {
+    sealed trait S
+    final case class Square(side: Int) extends S
+    val objectType = ObjectType.sealedTrait["Shape", S]
+    val notAGroup  = ObjectType.sealedTrait["Square", S]
+  }
+  object WithOval {
+    sealed trait S
+    final case class Square(side: Int)   extends S
+    final case class Circle(radius: Int) extends S
+    final case class Oval(width: Int)    extends S
+    val objectType = ObjectType.sealedTrait["Shape", S]
+  }
+  object Renamed  {
+    sealed trait S
+    final case class Square(side: Int)  extends S
+    final case class Round(radius: Int) extends S
+    val objectTypes = (ObjectType.sealedTrait["Shape", S], ObjectType["Circle", Round])
+  }
+
   // an interface's resolver serves `Tagged.label`, and the source gives `Tagged.label` a resolver too
-  val labels      = schema.definition("""
+  val labels = schema.definition("""
     interface Labelled { id: ID! }
     extend interface Labelled { label: String! }
     type Tagged implements Labelled { id: ID! }
@@ -107,6 +149,16 @@ object Bad {
     extend type Query { tagged: [Tagged!]! }
     """)
   final case class Tagged(id: String)
+
+  // the members of unions and interfaces above, and one class that is another type than the field's
+  val objects     = (
+    ObjectType["IntBox", Wrapper[Int]],
+    ObjectType["Circle", Circle],
+    ObjectType["Triangle", Triangle],
+    ObjectType["Square", Ring],
+    ObjectType["Circle", Ring],
+    ObjectType["Tagged", Tagged]
+  )
   val servedTwice = Source[IO]("labels", labels)(
     resolver.root[IO](labels.Query.tagged)(_ => IO.pure(List(Tagged("t1")))),
     resolver

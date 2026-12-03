@@ -31,16 +31,6 @@ final case class NodeResult(
     errors: Chain[FieldError]
 )
 
-/** Says which member of a union or an interface a Scala class is, when its name does not say and no other resolver
-  * shows it. The composition takes it after the sources: `Torpor[IO]((loans, books), Member["Loan", OnLoan])`. It is a
-  * value, not a given. The compose macro checks the class against that member.
-  */
-final class Member[Name <: String, A] private ()
-
-object Member {
-  def apply[Name <: String, A]: Member[Name, A] = new Member[Name, A]()
-}
-
 /** What the executor runs. Values are Scala values, held as `Any`; the compose macro proved their types. The arguments
   * are the value that the planner read with the fragment of the source.
   */

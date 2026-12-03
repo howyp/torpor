@@ -2,6 +2,7 @@ package net.andimiller.torpor.source
 
 import cats.data.NonEmptyList
 import cats.effect.IO
+import net.andimiller.torpor.core.ObjectType
 import net.andimiller.torpor.macros.schema
 import net.andimiller.torpor.source.{Planner, Source, Torpor, resolver}
 
@@ -10,6 +11,9 @@ object LimitsFixture {
   final case class A(id: String, name: String)
   final case class B(id: String, name: String)
   final case class C(id: String, name: String)
+
+  val nodeObjects =
+    (ObjectType["A", A], ObjectType["B", B], ObjectType["C", C])
 
   // `id` and `name` are in the value of each implementer. `children` is a resolver on each implementer, so it is
   // planned once for each.
@@ -45,7 +49,8 @@ object LimitsFixture {
             .batch((_, keys: NonEmptyList[String]) => none(keys))
         )
       )
-    )
+    ),
+    nodeObjects
   )
 
   val petsSdl = schema.definition("""

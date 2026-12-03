@@ -2,7 +2,7 @@ package net.andimiller.torpor.source
 
 import cats.effect.Concurrent
 import io.circe.{Decoder, Encoder, Json}
-import net.andimiller.torpor.core.{Binding, FieldAccess, FieldCoordinate, Member, ObjectAccess, Sdl, SnapshotCodec}
+import net.andimiller.torpor.core.{Binding, FieldAccess, FieldCoordinate, ObjectAccess, ObjectType, Sdl, SnapshotCodec}
 import net.andimiller.torpor.schema.{Schema, SdlFragment, TypeDef as SdlTypeDef, TypeKind, TypeRef as SdlRef}
 
 import scala.collection.mutable
@@ -12,14 +12,14 @@ object ComposeMacro {
 
   def plain[F[_]: Type](
       sources: Expr[Matchable],
-      members: Expr[Seq[Member[?, ?]]],
+      objectTypes: Expr[Tuple | ObjectType[?, ?] | ObjectType.SealedTrait[?, ?]],
       concurrent: Expr[Concurrent[F]]
   )(using Quotes): Expr[Torpor[F]] = {
     '{
       val all      = Source.all[F]($sources)
       val bindings = ComposeMacro.bindings(all)
       ${
-        val (objects, leaves, _) = checked[F](sources, members, 'bindings, isDurable = false)
+        val (objects, leaves, _) = checked[F](sources, objectTypes, 'bindings, isDurable = false)
         '{ Torpor.build[F](all, $objects, $leaves)(using $concurrent) }
       }
     }
@@ -27,14 +27,14 @@ object ComposeMacro {
 
   def durable[F[_]: Type](
       sources: Expr[Matchable],
-      members: Expr[Seq[Member[?, ?]]],
+      objectTypes: Expr[Tuple | ObjectType[?, ?] | ObjectType.SealedTrait[?, ?]],
       concurrent: Expr[Concurrent[F]]
   )(using Quotes): Expr[DurableTorpor[F]] = {
     '{
       val all      = Source.all[F]($sources)
       val bindings = ComposeMacro.bindings(all)
       ${
-        val (objects, leaves, codecs) = checked[F](sources, members, 'bindings, isDurable = true)
+        val (objects, leaves, codecs) = checked[F](sources, objectTypes, 'bindings, isDurable = true)
         '{ Torpor.buildDurable[F](all, $objects, $leaves, $codecs)(using $concurrent) }
       }
     }
@@ -59,7 +59,7 @@ object ComposeMacro {
     */
   private def checked[F[_]: Type](
       sources: Expr[Matchable],
-      members: Expr[Seq[Member[?, ?]]],
+      objectTypes: Expr[Tuple | ObjectType[?, ?] | ObjectType.SealedTrait[?, ?]],
       bindings: Expr[Map[String, Binding[?, ?]]],
       isDurable: Boolean
   )(using Quotes): (
@@ -83,6 +83,38 @@ object ComposeMacro {
     def literal(tpe: TypeRepr): String = tpe.dealias match {
       case ConstantType(StringConstant(s)) => s
       case other                           => report.errorAndAbort(s"expected a literal string type, found ${other.show}")
+    }
+
+    // ---- 0. the object types, from the type of the value that the composition took after the sources ----
+
+    /** Each object type and sealed trait in a value: the value itself, or each element of a tuple, also nested. */
+    def objectTypeValues(tpe: TypeRepr): List[TypeRepr] =
+      if (tpe <:< TypeRepr.of[ObjectType[?, ?]] || tpe <:< TypeRepr.of[ObjectType.SealedTrait[?, ?]]) List(tpe)
+      else if (tpe <:< TypeRepr.of[Tuple]) elements(tpe).flatMap(objectTypeValues)
+      else {
+        errors += s"the composition takes ObjectType[…] and ObjectType.sealedTrait[…] after the sources, or a tuple " +
+          s"of them, and ${tpe.name} is not one"
+        Nil
+      }
+
+    /** Each `ObjectType`: the SDL object type, and the Scala class that is that type. */
+    val explicitObjects = mutable.ListBuffer.empty[(String, TypeRepr)]
+
+    /** Each `ObjectType.sealedTrait`: the SDL union or interface, and the sealed type. */
+    val sealedTraits = mutable.ListBuffer.empty[(String, TypeRepr)]
+
+    objectTypeValues(objectTypes.asTerm.tpe.widen).foreach { tpe =>
+      val isObject = tpe <:< TypeRepr.of[ObjectType[?, ?]]
+      val owner    = if (isObject) TypeRepr.of[ObjectType].typeSymbol else TypeRepr.of[ObjectType.SealedTrait].typeSymbol
+      tpe.baseType(owner) match {
+        case AppliedType(_, List(ConstantType(StringConstant(name)), scala)) =>
+          (if (isObject) explicitObjects else sealedTraits) += (name -> scala.dealias)
+        case _                                                               =>
+          errors += s"the name of the SDL type must be a string literal, in ${tpe.name}"
+      }
+    }
+    explicitObjects.toList.groupBy { case (name, cls) => (name, cls.show) }.foreach { case ((name, cls), same) =>
+      if (same.size > 1) errors += s"the class $cls is given ${same.size} times as the SDL type $name; give it one time"
     }
 
     // ---- 1. read the sources from their types ----
@@ -244,6 +276,50 @@ object ComposeMacro {
       case _                      => Nil
     }
 
+    // ---- 4a. the cases of each sealed type: each case is the member of its name, where no binding of its own says
+    // another member. Each case must be a member, and each member must have a case.
+
+    /** The case classes of a sealed type, and of each sealed type inside it. */
+    def sealedCases(tpe: TypeRepr): List[TypeRepr] = tpe.typeSymbol.children.flatMap { child =>
+      if (child.flags.is(Flags.Sealed) && !child.flags.is(Flags.Case)) sealedCases(child.typeRef)
+      else List(child.typeRef)
+    }
+
+    // a case that is not a member has its message here, so not also where a resolver returns it
+    val notMembers    = mutable.Set.empty[String]
+    val bySealedTrait = sealedTraits.toList.flatMap { case (name, sealedType) =>
+      val written = s"ObjectType.sealedTrait[\"$name\", ${sealedType.name}]"
+      schema.types.get(name).filter(t => t.kind == TypeKind.UnionType || t.kind == TypeKind.InterfaceType) match {
+        case None        =>
+          errors += s"$written: the schema has no union or interface $name"
+          notMembers ++= sealedCases(sealedType).map(_.typeSymbol.fullName)
+          Nil
+        case Some(group) =>
+          val members  = possible(group)
+          val listed   = members.sorted.mkString(", ")
+          // each case, with the members that it is: what its own ObjectType says, or else the member of its name
+          val resolved = sealedCases(sealedType).map { cls =>
+            val own = explicitObjects.toList.collect { case (member, bound) if bound =:= cls => member }
+            (cls, if (own.nonEmpty) own else List(cls.typeSymbol.name), own.isEmpty)
+          }
+          resolved.foreach { case (cls, names, byName) =>
+            if (!names.exists(members.contains)) {
+              notMembers += cls.typeSymbol.fullName
+              errors += s"$written: the case ${cls.name} is not a member of $name ($listed)" +
+                (if (byName) s". Give ObjectType[\"<member>\", ${cls.name}] for it" else "")
+            }
+          }
+          val covered  = resolved.flatMap(_._2).toSet
+          members.filterNot(covered).sorted.foreach { member =>
+            errors += s"$written: the member $member of $name has no case in ${sealedType.name}"
+          }
+          resolved.collect { case (cls, names, true) if names.exists(members.contains) => names.head -> cls }
+      }
+    }
+
+    /** Each class that is an SDL object type, from each `ObjectType` and from each sealed type. */
+    val declaredObjects: List[(String, TypeRepr)] = explicitObjects.toList ++ bySealedTrait
+
     def render(ref: SdlRef): String = ref match {
       case SdlRef.Named(n)   => n
       case SdlRef.ListOf(o)  => s"[${render(o)}]"
@@ -256,10 +332,7 @@ object ComposeMacro {
     /** The classes that do not fit their SDL type. A resolver that reads such a class as its parent is not checked: the
       * class must change, so a message about the parent would be a second message for one mistake.
       */
-    val misfits = mutable.Set.empty[String]
-
-    /** Values of a union or an interface whose member is not known yet. */
-    val deferred = mutable.ListBuffer.empty[(TypeRepr, SdlTypeDef, String)]
+    val misfits = mutable.Set.from(notMembers)
 
     def unOption(tpe: TypeRepr): Option[TypeRepr] = tpe.dealias.asType match {
       case '[Option[a]] => Some(TypeRepr.of[a])
@@ -374,7 +447,13 @@ object ComposeMacro {
     def checkComposite(scala: TypeRepr, sdl: SdlTypeDef, at: String): Unit = {
       val symbol = scala.dealias.typeSymbol
       if (sdl.kind == TypeKind.ObjectType) {
-        if (!symbol.flags.is(Flags.Case)) {
+        // An ObjectType is optional here: the field says which SDL type the class is. A class with an ObjectType must
+        // be that SDL type.
+        val names = boundNames(scala)
+        if (names.nonEmpty && !names.contains(sdl.name)) {
+          if (misfits.add(symbol.fullName))
+            errors += s"$at: ${scala.name} is the object type ${names.mkString(" and ")}, but the SDL type here is ${sdl.name}"
+        } else if (!symbol.flags.is(Flags.Case)) {
           misfits += symbol.fullName
           errors += s"$at: ${scala.name} is not a case class, so its fields cannot be matched to the SDL type ${sdl.name}"
         } else
@@ -396,106 +475,42 @@ object ComposeMacro {
               }
               if (errors.size > before) misfits += symbol.fullName
           }
-      } else {
-        // A union or an interface. Which member each class is can depend on what other resolvers produce, so this
-        // waits until every object type is checked: see `resolveMembers`.
-        deferred += ((scala, sdl, at))
-      }
+      } else
+        // A union or an interface: the ObjectType of each class says which member it is
+        cases(scala).foreach { cls =>
+          val members = possible(sdl)
+          val listed  = members.sorted.mkString(", ")
+          val names   = boundNames(cls)
+          names.filter(members.contains) match {
+            case List(member)         => checkComposite(cls, schema.types(member), at)
+            case Nil if names.isEmpty =>
+              if (misfits.add(cls.typeSymbol.fullName))
+                errors += s"$at: ${cls.name} has no ObjectType as a member of the SDL type ${sdl.name} ($listed). " +
+                  s"In the file that defines ${cls.typeSymbol.name}, write `ObjectType[\"<member>\", ${cls.name}]`, " +
+                  "and give it to the composition after the sources"
+            // one message for each class, not one for each place that returns it
+            case Nil                  =>
+              if (misfits.add(cls.typeSymbol.fullName))
+                errors += s"$at: ${cls.name} is the object type ${names.mkString(" and ")}, which is not a member of the SDL type ${sdl.name} ($listed)"
+            case several              =>
+              if (misfits.add(cls.typeSymbol.fullName))
+                errors += s"$at: ${cls.name} is the object types ${several.sorted.mkString(" and ")}, which are all members of the SDL type ${sdl.name}, so a value of ${cls.name} cannot tell which it is"
+          }
+        }
     }
 
+    /** The SDL object types that an `ObjectType` says a class is. */
+    def boundNames(cls: TypeRepr): List[String] =
+      declaredObjects.collect { case (name, bound) if bound =:= cls.dealias => name }.distinct.sorted
+
     /** The classes that a Scala type can be: the parts of `A | B`, and the cases of a sealed type. */
-    def cases(tpe: TypeRepr): List[TypeRepr] = tpe.dealias match {
+    def cases(tpe: TypeRepr): List[TypeRepr]    = tpe.dealias match {
       case OrType(left, right) => cases(left) ++ cases(right)
       case other               =>
         val symbol = other.typeSymbol
         if (symbol.flags.is(Flags.Sealed) && !symbol.flags.is(Flags.Case))
           symbol.children.flatMap(c => cases(c.typeRef))
         else List(other)
-    }
-
-    /** `Member["Loan", OnLoan]`, as the composition got it. */
-    final case class Declared(member: String, cls: TypeRepr) {
-      def render: String = s"Member[\"$member\", ${cls.name}]"
-    }
-    val declared = (members match {
-      case Varargs(items) => items.toList
-      case _              => report.errorAndAbort("give each Member one by one, after the sources", members)
-    }).map { item =>
-      item.asTerm.tpe.widen.baseType(TypeRepr.of[Member].typeSymbol) match {
-        case AppliedType(_, List(ConstantType(StringConstant(member)), cls)) => Declared(member, cls)
-        case _                                                               =>
-          report.errorAndAbort("a Member names an SDL type as a string literal, such as Member[\"Loan\", OnLoan]", item)
-      }
-    }
-    val usedMembers = mutable.Set.empty[Declared]
-    declared.foreach { d =>
-      if (!schema.types.get(d.member).exists(_.kind == TypeKind.ObjectType))
-        errors += s"${d.render}: the schema has no object type ${d.member}"
-    }
-    declared.groupBy(_.cls.typeSymbol.fullName).values.filter(_.size > 1).foreach { same =>
-      errors += s"${same.map(_.render).mkString(" and ")}: a class is one member only"
-    }
-
-    /** Which member of a union or an interface a class is: what a `Member` says, or the member with the name of the
-      * class, or the one member that another resolver already produces as this class. A `Member` that names a type
-      * which is not one of the members is a mistake, not a reason to try the other two.
-      */
-    def memberOf(cls: TypeRepr, sdl: SdlTypeDef, members: List[String]): Option[String] =
-      declared.find(_.cls =:= cls) match {
-        case Some(d) if members.contains(d.member) => usedMembers += d; Some(d.member)
-        case Some(d)                               =>
-          usedMembers += d
-          errors += s"${d.render}: ${d.member} is not a member of ${sdl.name} (${members.sorted.mkString(", ")})"
-          None
-        case None                                  => inferredMember(cls, members)
-      }
-
-    def inferredMember(cls: TypeRepr, members: List[String]): Option[String] =
-      Some(cls.typeSymbol.name)
-        .filter(members.contains)
-        .orElse {
-          bound.keys
-            .collect { case (sdl, name) if name == cls.typeSymbol.fullName && members.contains(sdl) => sdl }
-            .toList
-            .distinct match {
-            case List(only) => Some(only)
-            case _          => None
-          }
-        }
-
-    def resolveMembers(): Unit = {
-      var progress                                                    = true
-      while (deferred.nonEmpty && progress) {
-        val waiting = deferred.toList
-        deferred.clear()
-        progress = false
-        waiting.foreach { case (scala, sdl, at) =>
-          val members = possible(sdl)
-          cases(scala).foreach { cls =>
-            memberOf(cls, sdl, members) match {
-              case Some(member) => progress = true; checkComposite(cls, schema.types(member), at)
-              case None         => deferred += ((cls, sdl, at))
-            }
-          }
-        }
-      }
-      // a class that is two members already has its own message: see the check for one class in two members
-      def isTwoMembers(cls: TypeRepr, members: List[String]): Boolean =
-        bound.keys.count { case (member, name) => name == cls.typeSymbol.fullName && members.contains(member) } > 1
-      // a class with a `Member` that names a wrong type already has its own message
-      def hasMember(cls: TypeRepr): Boolean                           = declared.exists(_.cls =:= cls)
-      deferred.toList
-        .filterNot { case (cls, sdl, _) => isTwoMembers(cls, possible(sdl)) || hasMember(cls) }
-        .foreach { case (cls, sdl, at) =>
-          errors += s"$at: cannot tell which member of the SDL type ${sdl.name} (${possible(sdl).sorted.mkString(", ")}) the class ${cls.name} is. Give the class the name of the member, or give `Member[\"<member>\", ${cls.name}]` to the composition, after the sources"
-        }
-      deferred.clear()
-      declared
-        .filterNot(usedMembers)
-        .filter(d => schema.types.get(d.member).exists(_.kind == TypeKind.ObjectType))
-        .foreach { d =>
-          errors += s"${d.render}: no resolver returns ${d.cls.name} as a union or an interface, so this does nothing"
-        }
     }
 
     // a leaf that a resolver returns directly (a root scalar, or a scalar that a source adds to a type)
@@ -548,21 +563,6 @@ object ComposeMacro {
             leaves += '{ FieldCoordinate(${ Expr(p.parent) }, ${ Expr(p.field) }) -> $write }
           }
       }
-    }
-
-    resolveMembers()
-
-    // A union or interface value is told apart by its class, so two members cannot be the same class.
-    schema.types.values.filter(t => t.kind == TypeKind.UnionType || t.kind == TypeKind.InterfaceType).foreach { tpe =>
-      val members = possible(tpe).toSet
-      bound.toList
-        .collect { case ((sdl, cls), (scala, _)) if members(sdl) => (cls, sdl, scala) }
-        .groupBy(_._1)
-        .foreach {
-          case (_, same) if same.map(_._2).distinct.size > 1 =>
-            errors += s"the SDL type ${tpe.name} cannot tell ${same.map(_._2).distinct.sorted.mkString(" from ")}: they are the same class ${same.head._3.typeSymbol.name} at runtime"
-          case _                                             => ()
-        }
     }
 
     // ---- 5. links: every Scala class that is a keyed resolver's parent type must be what its key function takes ----

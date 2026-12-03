@@ -3,7 +3,7 @@ package net.andimiller.torpor.source.examples
 import cats.data.NonEmptyList
 import cats.effect.IO
 import cats.syntax.all.*
-import net.andimiller.torpor.core.{FieldCoordinate, FieldError, HookError, InvalidInputException, Member}
+import net.andimiller.torpor.core.{FieldCoordinate, FieldError, HookError, InvalidInputException, ObjectType}
 import net.andimiller.torpor.macros.schema
 import net.andimiller.torpor.source.{Source, Torpor, resolver}
 
@@ -28,9 +28,18 @@ object Library {
 
   final case class Book(id: String, title: String)
 
-  // These two classes are produced only as members of the union, and their names are not the names of the members.
+  // Branch, BranchSet and Book are values of interfaces, and OnLoan and Missing of a union whose members have other
+  // names. Each ObjectType says which member a class is.
   final case class OnLoan(book: String, held: Held)
   final case class Missing(missing: List[String])
+
+  val objects = (
+    ObjectType["Branch", Branch],
+    ObjectType["BranchSet", BranchSet],
+    ObjectType["Book", Book],
+    ObjectType["Loan", OnLoan],
+    ObjectType["NotHeld", Missing]
+  )
 
   /** A Scala union type. It needs no encoder. */
   type LoanResult = OnLoan | Missing
@@ -220,8 +229,8 @@ object Library {
     }
   )
 
-  // `OnLoan` and `Missing` are returned only as a `LoanResult`, and their names are not the names of its members
+  // `OnLoan` and `Missing` are returned only as a `LoanResult`, and their ObjectType values say which member each is
   def torpor(backend: Backend): Torpor[IO] =
-    Torpor[IO]((Branches(backend), Loans(backend)), Member["Loan", OnLoan], Member["NotHeld", Missing])
+    Torpor[IO]((Branches(backend), Loans(backend)), objects)
       .withErrors(errors)
 }

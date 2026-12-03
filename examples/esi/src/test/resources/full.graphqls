@@ -8,6 +8,7 @@ type Character {
   id: ID!
   name: String!
   corporation: Corporation!
+  groups: [Group!]!
 }
 
 type Constellation {
@@ -22,6 +23,8 @@ type Corporation {
   ticker: String!
   alliance: Alliance
 }
+
+union Group = Corporation | Alliance
 
 type Query {
   character(id: ID, name: String): Character
