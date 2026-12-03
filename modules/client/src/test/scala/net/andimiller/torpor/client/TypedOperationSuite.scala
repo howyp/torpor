@@ -260,14 +260,14 @@ final class TypedOperationSuite extends munit.FunSuite {
   test("a literal argument of the wrong type does not compile") {
     val errors = compileErrors("""petshop.operation("{ pets(first: \"two\") { name } }")""")
 
-    assert(errors.contains("argument 'first' is an Int, but got the string \"two\""), errors)
+    assert(errors.contains("Expected type 'Int', found '\"two\"'"), errors)
   }
 
   test("a variable used where another type is expected does not compile") {
     val errors = compileErrors("""petshop.operation("query Q($first: String) { pets(first: $first) { name } }")""")
 
     assert(
-      errors.contains("variable '$first' is a 'String', which cannot be used where a 'Int' is expected"),
+      errors.contains("Variable '$first' of type 'String' used in position expecting type 'Int'"),
       errors
     )
   }
@@ -275,7 +275,7 @@ final class TypedOperationSuite extends munit.FunSuite {
   test("a fragment that can never apply does not compile") {
     val errors = compileErrors("""petshop.operation("{ pets { ... on Shelter { name } } }")""")
 
-    assert(errors.contains("inline fragment on 'Shelter' can never apply to 'Pet'"), errors)
+    assert(errors.contains("objects of type 'Pet' can never be of type 'Shelter'"), errors)
   }
 
   test("an operation may interpolate a constant selection that several operations share") {

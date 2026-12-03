@@ -2,6 +2,7 @@ package net.andimiller.torpor.client
 
 import cats.effect.IO
 import io.circe.{Decoder, Json}
+import net.andimiller.torpor.core.{Binding, ObjectType}
 import net.andimiller.torpor.http.TorporHttp
 import net.andimiller.torpor.macros.schema
 import net.andimiller.torpor.source.*
@@ -20,25 +21,23 @@ object PetId {
 /** Typed operations run against a real torpor server, in process. */
 final class GraphQLClientSuite extends munit.CatsEffectSuite {
 
-  private val sdl = schema"""enum Species { DOG CAT }
-    |type Pet { id: ID! name: String! species: Species! age: Int owner: Owner }
-    |type Owner { name: String! pets: [Pet!]! }
-    |type Shelter { name: String! capacity: Int! }
-    |union Home = Owner | Shelter
-    |extend type Query {
-    |  pets(species: Species, first: Int): [Pet!]!
-    |  pet(id: ID!): Pet
-    |  home(pet: ID!): Home
-    |}"""
+  import GraphQLClientSuite.*
 
-  private def pet(id: String, name: String, age: Option[Int]): Json =
-    Json.obj(
-      "id"      -> Json.fromString(id),
-      "name"    -> Json.fromString(name),
-      "species" -> Json.fromString("DOG"),
-      "age"     -> age.fold(Json.Null)(Json.fromInt),
-      "owner"   -> Json.obj("name" -> Json.fromString("Ada"), "pets" -> Json.arr())
-    )
+  private val sdl = schema
+    .binds(Binding.enumeration["Species", Species])
+    .definition("""enum Species { DOG CAT }
+    type Pet { id: ID! name: String! species: Species! age: Int owner: Owner }
+    type Owner { name: String! pets: [Pet!]! }
+    type Shelter { name: String! capacity: Int! }
+    union Home = Owner | Shelter
+    extend type Query {
+      pets(species: Species, first: Int): [Pet!]!
+      pet(id: ID!): Pet
+      home(pet: ID!): Home
+    }""")
+
+  private def pet(id: String, name: String, age: Option[Int]): Pet =
+    Pet(id = id, name = name, species = Species.DOG, age = age, owner = Some(Owner(name = "Ada", pets = Nil)))
 
   private val pets = List(pet("1", "Rex", Some(3)), pet("2", "Fido", None), pet("3", "Bo", Some(7)))
 
@@ -46,24 +45,15 @@ final class GraphQLClientSuite extends munit.CatsEffectSuite {
     resolver.root[IO](sdl.Query.pets)(args => IO.pure(pets.take(args.first.getOrElse(pets.size)))),
     resolver.root[IO](sdl.Query.pet) { args =>
       if (args.id == "broken") IO.raiseError(new RuntimeException("the kennel is closed"))
-      else IO.pure(pets.find(_.hcursor.get[String]("id").contains(args.id)))
+      else IO.pure(pets.find(_.id == args.id))
     },
-    resolver.root[IO](sdl.Query.home) { _ =>
-      IO.pure(
-        Option(
-          Json.obj(
-            "__typename" -> Json.fromString("Shelter"),
-            "name"       -> Json.fromString("Paws"),
-            "capacity"   -> Json.fromInt(40)
-          )
-        )
-      )
-    }
+    resolver.root[IO](sdl.Query.home)(_ => IO.pure(Option[Owner | Shelter](Shelter(name = "Paws", capacity = 40))))
   )
 
   private val client: IO[GraphQLClient[IO]] =
-    Torpor[IO](source).startup.map { (torpor, schema) =>
-      new GraphQLClient[IO](Client.fromHttpApp(TorporHttp.routes(torpor, schema).orNotFound), uri"/graphql")
+    IO {
+      val torpor = Torpor[IO](source, homes)
+      new GraphQLClient[IO](Client.fromHttpApp(TorporHttp.routes(torpor).orNotFound), uri"/graphql")
     }
 
   private val petshop = Api.sdl(PetshopSchema.sdl)
@@ -255,4 +245,16 @@ final class GraphQLClientSuite extends munit.CatsEffectSuite {
       assertEquals(ages, List(Some(3L), None, Some(7L)))
     }
   }
+}
+
+object GraphQLClientSuite {
+
+  enum Species { case DOG, CAT }
+
+  final case class Pet(id: String, name: String, species: Species, age: Option[Int], owner: Option[Owner])
+  final case class Owner(name: String, pets: List[Pet])
+  final case class Shelter(name: String, capacity: Int)
+
+  // `Home` is a union, so each class that a resolver returns as a `Home` says which member it is
+  val homes = (ObjectType["Owner", Owner], ObjectType["Shelter", Shelter])
 }
