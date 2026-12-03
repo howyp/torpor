@@ -643,7 +643,7 @@ The report gives the depth of the query, the number of fields it selects, and th
 
 This guide calls a pet shop API from a Scala service with `torpor-client`. You write each operation one time, as GraphQL. When your code compiles, the client checks the operation against the schema, and makes the type of its response from the fields that it selects. Thus there are no case classes to keep in step with the operation, and the client does not generate code.
 
-The client needs only the schema. The server does not have to be a Torpor server.
+The client needs only the schema. The server does not have to be a Torpor server. For a complete client, see [`examples/esi-client`](examples/esi-client).
 
 The client needs Scala 3.3 or later, cats-effect 3, circe 0.14 and http4s 0.23. In the samples, replace `@VERSION@` with the Torpor release that you use.
 
@@ -909,12 +909,13 @@ val serverOnly = Api.binds(Bindings(ServerBinding.result["Int", Long])).definiti
 
 ## Examples
 
-The repository has two complete services. Both serve ESI, the public API of EVE Online.
+The repository has two complete services and a client. All of them use ESI, the public API of EVE Online.
 
 | Example | Contents |
 | --- | --- |
 | [`examples/esi`](examples/esi) | A Torpor server with three sources, lazy hydration, a route that fans out over many levels, a `POST /explain` route, and tests that count the calls of each query |
 | [`examples/esi-caliban`](examples/esi-caliban) | The same service, written with Caliban. Compare it with `examples/esi` to see the differences between the two libraries. Its tests count the calls of each query, which shows why the batch signature matters. |
+| [`examples/esi-client`](examples/esi-client) | A `torpor-client` that calls the server of `examples/esi`. It has typed operations with variables and a union, and tests that run them against that server in the same process |
 
 ## Status
 
