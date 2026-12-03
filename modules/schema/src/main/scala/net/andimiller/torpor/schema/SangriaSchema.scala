@@ -7,9 +7,11 @@ import sangria.ast
 import sangria.execution.{ExceptionHandler, Executor, ValueCollector, VariableValue, WithViolations}
 import sangria.marshalling.{InputUnmarshaller, MarshallerCapability}
 import sangria.marshalling.queryAst.*
-import sangria.renderer.{SchemaFilter, SchemaRenderer}
+import sangria.renderer.{QueryRenderer, SchemaFilter, SchemaRenderer}
 import sangria.schema.{
+  AbstractType,
   DefaultAstSchemaBuilder,
+  Type as SangriaType,
   EnumType,
   InputObjectType,
   InputType,
@@ -40,6 +42,48 @@ final private[torpor] class SangriaSchema private (underlying: Underlying[Any, A
       .toList
       .map(SangriaSchema.error(source, _))
       .filterNot(SangriaSchema.isFalseSpread)
+
+  /** The text of the document, with `__typename` in each selection set of a field whose type is a union or an
+    * interface, where that selection set does not select it already.
+    */
+  def withTypenames(document: ast.Document): String = {
+    def selectsTypename(selections: Vector[ast.Selection]): Boolean                                   = selections.exists {
+      case field: ast.Field => field.alias.isEmpty && field.name == "__typename"
+      case _                => false
+    }
+    def typename(selections: Vector[ast.Selection], tpe: Option[SangriaType]): Vector[ast.Selection]  = tpe match {
+      case Some(_: AbstractType) if !selectsTypename(selections) =>
+        selections :+ ast.Field(None, "__typename", Vector.empty, Vector.empty, Vector.empty)
+      case _                                                     => selections
+    }
+    def within(selections: Vector[ast.Selection], parent: Option[SangriaType]): Vector[ast.Selection] =
+      selections.map {
+        case field: ast.Field if field.selections.nonEmpty =>
+          val tpe = parent
+            .collect { case objectLike: ObjectLikeType[?, ?] => objectLike }
+            .flatMap(_.getField(underlying, field.name).headOption)
+            .map(_.fieldType.namedType)
+          field.copy(selections = typename(within(field.selections, tpe), tpe))
+        case fragment: ast.InlineFragment                  =>
+          val tpe =
+            fragment.typeCondition.flatMap(condition => underlying.outputTypes.get(condition.name)).orElse(parent)
+          fragment.copy(selections = within(fragment.selections, tpe))
+        case other                                         => other
+      }
+    val definitions                                                                                   = document.definitions.map {
+      case operation: ast.OperationDefinition =>
+        val root: Option[SangriaType] = operation.operationType match {
+          case ast.OperationType.Query        => Some(underlying.query)
+          case ast.OperationType.Mutation     => underlying.mutation
+          case ast.OperationType.Subscription => underlying.subscription
+        }
+        operation.copy(selections = within(operation.selections, root))
+      case fragment: ast.FragmentDefinition   =>
+        fragment.copy(selections = within(fragment.selections, underlying.outputTypes.get(fragment.typeCondition.name)))
+      case other                              => other
+    }
+    QueryRenderer.renderPretty(document.copy(definitions = definitions))
+  }
 
   /** The schema as one SDL document. */
   // Sangria has scalars of its own that the specification does not have, such as `Long` and `BigDecimal`. A fragment

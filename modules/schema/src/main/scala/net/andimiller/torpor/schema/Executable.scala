@@ -94,6 +94,12 @@ object Executable {
       selected <- select(document, operationName, source)
     } yield Validated(document, selected)(new ParsedQuery(parsed))
 
+  /** The text of a validated document, with `__typename` in each selection set of a union or an interface. A client
+    * reads `__typename` to know which member of the union or the interface each value is.
+    */
+  def withTypenames(schema: Schema, validated: Validated): String =
+    schema.sangria.withTypenames(validated.parsed.document)
+
   /** Parse and validate without selecting an operation. Used by the conformance suite. */
   def parse(
       schema: Schema,
