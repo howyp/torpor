@@ -70,11 +70,9 @@ object Check {
     else if (text.startsWith("[")) TypeRef.ListOf(parse(text.drop(1).dropRight(1)))
     else TypeRef.Named(text)
 
-  /** Scala types that can never be a whole input object. */
-  private val primitives: Set[String] =
-    Set("String", "Boolean", "Int", "Long", "Double", "Float", "BigInt", "BigDecimal", "Unit")
-
+  /** The Scala types that a built-in scalar is written as, with no binding. */
   private val leaves: Map[String, Set[String]] = Map(
+    "ID"      -> Set("String", "Int", "Long"),
     "String"  -> Set("String"),
     "Boolean" -> Set("Boolean"),
     "Int"     -> Set("Int", "Long", "BigInt"),
@@ -83,30 +81,58 @@ object Check {
 
 }
 
-final private[client] class Check(schema: Schema, document: ExecutableDocument) {
+/** `bound` is the Scala type of each binding of the API, by the name of its SDL type. */
+final private[client] class Check(
+    schema: Schema,
+    document: ExecutableDocument,
+    bound: Map[String, String] = Map.empty
+) {
 
   import Check.*
 
+  /** A value given for a scalar or an enum. A bound type is written as its Scala type. With no binding, a built-in
+    * scalar is written as a Scala type of its own, an enum as its values as literals, and a custom scalar has no way to
+    * be written.
+    */
   private def leaf(name: String, shape: Shape, path: String): List[String] =
     shape match {
-      case Shape.Trusted(_)         => Nil
-      case Shape.Leaf(scala)        =>
-        leaves.get(name).filterNot(_.contains(scala)).toList.map { allowed =>
-          s"$path is a $name in the schema, so it is written as ${allowed.toList.sorted.mkString(" or ")}, not $scala"
-        }
-      // a literal is a string, unless the type is an enum: then each literal is one of its values
-      case Shape.Literals(literals) =>
-        schema.types.get(name).filter(_.kind == TypeKind.EnumType) match {
-          case None             => leaf(name, Shape.Leaf("String"), path)
-          case Some(definition) =>
-            val values = definition.enumValues.map(_.name)
+      case Shape.Trusted(_)                                                => Nil
+      case Shape.Bound(names, _) if names.contains(name)                   => Nil
+      case _ if bound.contains(name)                                       =>
+        List(
+          s"$path is the ${kind(name)} $name, which the API binds to ${bound(name)}, so it is written as a " +
+            s"${bound(name)}, not ${shape.render}"
+        )
+      case Shape.Bound(_, plain)                                           => leaf(name, plain, path)
+      case _ if schema.types.get(name).exists(_.kind == TypeKind.EnumType) =>
+        val values = schema.types(name).enumValues.map(_.name)
+        shape match {
+          case Shape.Literals(literals) =>
             literals.filterNot(values.contains).map { literal =>
               s"$path is the enum $name in the schema, but \"$literal\" is not one of its values: ${values.mkString(", ")}"
             }
+          case other                    =>
+            List(
+              s"$path is the enum $name in the schema, so it is written as one of its values as a literal, such as " +
+                s"\"${values.head}\", not ${other.render}. For a Scala enum, give Binding.enumeration[\"$name\", …]"
+            )
         }
-      case other                    =>
-        List(s"$path is the scalar or enum $name in the schema, so it cannot be written as ${other.render}")
+      case _ if !leaves.contains(name)                                     =>
+        List(
+          s"$path is the scalar $name, which has no binding. Give Binding.scalar[\"$name\", A] to Api.binds; for " +
+            "JSON as it is, A is io.circe.Json"
+        )
+      case Shape.Literals(_)                                               => leaf(name, Shape.Leaf("String"), path)
+      case Shape.Leaf(scala)                                               =>
+        leaves.get(name).filterNot(_.contains(scala)).toList.map { allowed =>
+          s"$path is the scalar $name in the schema, so it is written as ${allowed.toList.sorted.mkString(" or ")}, not $scala"
+        }
+      case other                                                           =>
+        List(s"$path is the scalar $name in the schema, so it cannot be written as ${other.render}")
     }
+
+  private def kind(name: String): String =
+    if (schema.types.get(name).exists(_.kind == TypeKind.EnumType)) "enum" else "scalar"
 
   /** A value given for an input of type `tpe`, or the absence of one. An input that must be given a value is not an
     * `Option`, nor `null`; a list is a collection; an input object is a record with no field the schema lacks and every
@@ -128,6 +154,7 @@ final private[client] class Check(schema: Schema, document: ExecutableDocument) 
   private def inputValue(tpe: TypeRef, shape: Shape, path: String): List[String] =
     (tpe, shape) match {
       case (_, Shape.Trusted(_))                     => Nil
+      case (_, Shape.Alternatives(shapes))           => shapes.flatMap(inputValue(tpe, _, path)).distinct
       case (TypeRef.NonNull(of), other)              => inputValue(of, other, path)
       case (TypeRef.ListOf(of), Shape.Many(element)) => input(of, hasDefault = false, Some(element), s"$path[]")
       case (TypeRef.ListOf(_), other)                =>
@@ -136,7 +163,7 @@ final private[client] class Check(schema: Schema, document: ExecutableDocument) 
         schema.types.get(name) match {
           case Some(definition) if definition.kind == TypeKind.InputObjectType =>
             other match {
-              case Shape.Record(_, fields)                 =>
+              case Shape.Record(_, fields) =>
                 val declared = definition.fields.map(_.name).toSet
                 val unknown  = fields.map(_._1).filterNot(declared).map { field =>
                   s"$path has a field '$field', which the input type $name does not have"
@@ -144,11 +171,12 @@ final private[client] class Check(schema: Schema, document: ExecutableDocument) 
                 unknown ++ definition.fields.flatMap { field =>
                   input(field.tpe, field.defaultValue.isDefined, fields.toMap.get(field.name), s"$path.${field.name}")
                 }
-              // a type of the caller's own stands for the whole input object: its encoder decides what is sent
-              case Shape.Leaf(scala) if !primitives(scala) => Nil
-              case notRecord                               =>
+              case Shape.Leaf("input(…)")  =>
+                List(s"$path holds input objects whose type does not say which fields they have")
+              case notRecord               =>
                 List(
-                  s"$path is the input type $name in the schema, so it is written with input(…), not ${notRecord.render}"
+                  s"$path is the input type $name in the schema, so it is written with input(…) or a case class, " +
+                    s"not ${notRecord.render}"
                 )
             }
           case _                                                               => leaf(name, other, path)

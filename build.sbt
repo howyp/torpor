@@ -142,7 +142,7 @@ lazy val client = (project in file("modules/client"))
   )
 
 lazy val conformance = (project in file("modules/conformance"))
-  .dependsOn(core, schema, macros, source, snapshot, explain, relay, http, testkit)
+  .dependsOn(core, schema, macros, source, snapshot, explain, relay, http, testkit, client)
   .settings(commonSettings)
   .settings(
     name           := "torpor-conformance",
@@ -208,7 +208,7 @@ lazy val esiCaliban = (project in file("examples/esi-caliban"))
 
 // README.md is generated: edit doc-src/README.md, then `sbt docs/mdoc`.
 lazy val docs = (project in file("docs-mdoc"))
-  .dependsOn(source, macros, http, explain, testkit, examplesSharedEsi)
+  .dependsOn(source, macros, http, explain, testkit, client, examplesSharedEsi)
   .enablePlugins(MdocPlugin)
   .settings(commonSettings)
   .settings(
