@@ -12,7 +12,7 @@ package net.andimiller.torpor.core
 final class Sdl[Text <: String] private[torpor] (
     val text: String,
     private[torpor] val arguments: Map[FieldCoordinate, ArgumentShape],
-    private[torpor] val bindings: Map[String, Binding[?, ?]]
+    private[torpor] val bindings: Map[String, TypeBinding[?, ?]]
 ) extends Selectable {
 
   /** `sdl.Query`. The refinement of the macro decides which names compile; this only builds the value. */

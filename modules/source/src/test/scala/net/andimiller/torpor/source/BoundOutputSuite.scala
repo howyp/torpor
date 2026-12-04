@@ -3,7 +3,7 @@ package net.andimiller.torpor.source
 import cats.effect.IO
 import io.circe.{Decoder, Encoder, Json}
 import io.circe.parser.parse
-import net.andimiller.torpor.core.{Binding, Bindings}
+import net.andimiller.torpor.core.{Binding, Bindings, ServerBinding}
 import net.andimiller.torpor.macros.schema
 
 import scala.compiletime.testing.typeCheckErrors
@@ -61,7 +61,7 @@ object ResultFixture {
   val bindings = {
     given Encoder[PetId]   = Encoder[String].contramap(id => s"pet-${id.value}")
     given Encoder[OwnerId] = Encoder[String].contramap(_.value)
-    Bindings(Binding.result["ID", PetId], Binding.result["ID", OwnerId], Binding.result["Int", Long])
+    Bindings(ServerBinding.result["ID", PetId], ServerBinding.result["ID", OwnerId], ServerBinding.result["Int", Long])
   }
 
   val sdl = schema
@@ -207,7 +207,7 @@ final class BoundOutputSuite extends munit.CatsEffectSuite {
 
   test("a domain type for ID with no result binding does not compile") {
     val errors = refused("Torpor[IO](ResultFixture.plainSource[ResultFixture.DomainId])")
-    assert(errors.exists(_.contains("""give Binding.result["ID", PetId]""")), errors)
+    assert(errors.exists(_.contains("""give ServerBinding.result["ID", PetId]""")), errors)
   }
 
   test("a Long for an Int field does not compile, because an Int is 32 bits") {
@@ -230,7 +230,7 @@ final class BoundOutputSuite extends munit.CatsEffectSuite {
     val errors = refused(
       """schema
            .binds(Binding.scalar["Stamp", Long])
-           .binds(Binding.enumeration["Mood", BoundOutputFixture.Mood], Binding.result["String", BoundOutputFixture.Stamp])
+           .binds(Binding.enumeration["Mood", BoundOutputFixture.Mood], ServerBinding.result["String", BoundOutputFixture.Stamp])
            .definition("scalar Stamp enum Mood { HAPPY SAD } extend type Query { x: String }")"""
     )
     assertEquals(errors, Nil)
@@ -238,9 +238,9 @@ final class BoundOutputSuite extends munit.CatsEffectSuite {
 
   test("a result binding is for a built-in scalar only") {
     val errors = refused(
-      """schema.binds(Binding.result["Stamp", String]).definition("extend type Query { x: Int }")"""
+      """schema.binds(ServerBinding.result["Stamp", String]).definition("extend type Query { x: Int }")"""
     )
-    assert(errors.exists(_.contains("Binding.result is for a built-in scalar")), errors)
+    assert(errors.exists(_.contains("ServerBinding.result is for a built-in scalar")), errors)
   }
 
   // ---- the sources of one server agree on each binding ----

@@ -1,7 +1,16 @@
 package net.andimiller.torpor.macros
 
 import io.circe.Json
-import net.andimiller.torpor.core.{ArgumentShape, Arguments, Binding, Bindings, FieldCoordinate, Sdl}
+import net.andimiller.torpor.core.{
+  ArgumentShape,
+  Arguments,
+  Binding,
+  Bindings,
+  FieldCoordinate,
+  Sdl,
+  ServerBinding,
+  TypeBinding
+}
 import net.andimiller.torpor.schema.{Schema, SdlFragment, TypeDef as SdlTypeDef, TypeKind, TypeRef as SdlType}
 
 import scala.quoted.*
@@ -23,7 +32,7 @@ final class SchemaBuilder[Used, Bound] private[macros] (
     /** Not part of the API: the generated code reads it. */
     val usedFragments: List[Sdl[?]],
     /** Not part of the API: the generated code reads it. */
-    val ownBindings: List[Binding[?, ?]]
+    val ownBindings: List[TypeBinding[?, ?]]
 ) {
 
   /** Other fragments that this one uses. They add no SDL. They make their enums and input objects known here, so that
@@ -32,10 +41,12 @@ final class SchemaBuilder[Used, Bound] private[macros] (
   transparent inline def uses(inline fragments: Sdl[?]*): SchemaBuilder[?, Bound] =
     ${ SchemaMacro.uses[Used, Bound]('this, 'fragments) }
 
-  /** The bindings of the application: a `Bindings` value, or each `Binding`. A fragment can take a binding for a type
-    * that it does not declare, so each fragment of an application takes the same `Bindings`.
+  /** The bindings of the application: a `Bindings` value, or each `Binding` and `ServerBinding`. A fragment can take a
+    * binding for a type that it does not declare, so each fragment of an application takes the same `Bindings`.
     */
-  transparent inline def binds(inline bindings: (Binding[?, ?] | Bindings[?])*): SchemaBuilder[Used, ?] =
+  transparent inline def binds(
+      inline bindings: (Binding[?, ?] | ServerBinding[?, ?] | Bindings[?])*
+  ): SchemaBuilder[Used, ?] =
     ${ SchemaMacro.binds[Used, Bound]('this, 'bindings) }
 
   /** The SDL of the fragment: a string literal, or a string literal with `.stripMargin`. */
@@ -60,11 +71,11 @@ object SchemaMacro {
   /** Called by code that the macros generate; not part of the API. */
   def builder[Used, Bound](
       used: List[Sdl[?]],
-      bindings: List[Binding[?, ?]]
+      bindings: List[TypeBinding[?, ?]]
   ): SchemaBuilder[Used, Bound] = new SchemaBuilder[Used, Bound](used, bindings)
 
   /** Called by code that the macros generate; not part of the API. */
-  def flatten(items: List[Any]): List[Binding[?, ?]] = items.flatMap(Bindings.flatten)
+  def flatten(items: List[Any]): List[TypeBinding[?, ?]] = items.flatMap(Bindings.flatten)
 
   private def elements(using Quotes)(tuple: quotes.reflect.TypeRepr): List[quotes.reflect.TypeRepr] = {
     import quotes.reflect.*
@@ -97,7 +108,7 @@ object SchemaMacro {
 
   def binds[Used: Type, Bound: Type](
       self: Expr[SchemaBuilder[Used, Bound]],
-      bindings: Expr[Seq[Binding[?, ?] | Bindings[?]]]
+      bindings: Expr[Seq[Binding[?, ?] | ServerBinding[?, ?] | Bindings[?]]]
   )(using Quotes): Expr[SchemaBuilder[Used, ?]] = {
     import quotes.reflect.*
     val items                          = bindings match {
@@ -186,7 +197,7 @@ object SchemaMacro {
 
     /** Each binding in what `binds` got: a `Binding`, or the bindings of a `Bindings`. */
     def bindingTypes(tpe: TypeRepr): List[TypeRepr] =
-      if (tpe <:< TypeRepr.of[Binding[?, ?]]) List(tpe)
+      if (tpe <:< TypeRepr.of[TypeBinding[?, ?]]) List(tpe)
       else
         tpe.baseType(TypeRepr.of[Bindings].typeSymbol) match {
           case AppliedType(_, List(inside)) => groupTypes(inside)
@@ -208,12 +219,12 @@ object SchemaMacro {
     }
 
     val supplied = taken.map { case (tpe, origin) =>
-      tpe.baseType(TypeRepr.of[Binding].typeSymbol) match {
+      tpe.baseType(TypeRepr.of[TypeBinding].typeSymbol) match {
         case AppliedType(_, List(ConstantType(StringConstant(name)), scala)) =>
           val kind =
             if (tpe <:< TypeRepr.of[Binding.Enumeration[?, ?]]) Kind.Enumeration
-            else if (tpe <:< TypeRepr.of[Binding.Input[?, ?]]) Kind.Input
-            else if (tpe <:< TypeRepr.of[Binding.Result[?, ?]]) Kind.Result
+            else if (tpe <:< TypeRepr.of[ServerBinding.Input[?, ?]]) Kind.Input
+            else if (tpe <:< TypeRepr.of[ServerBinding.Result[?, ?]]) Kind.Result
             else Kind.Scalar
           Own(name, scala, kind, origin)
         case _                                                               =>
@@ -230,12 +241,12 @@ object SchemaMacro {
     val builtinScalars = Set("Int", "Float", "String", "Boolean", "ID")
     results.foreach { result =>
       if (!builtinScalars(result.name))
-        errors += s"Binding.result is for a built-in scalar: Int, Float, String, Boolean or ID. For ${result.name}, " +
+        errors += s"ServerBinding.result is for a built-in scalar: Int, Float, String, Boolean or ID. For ${result.name}, " +
           "give Binding.scalar or Binding.enumeration"
     }
-    val resultKeys     = results.map(result => Binding.Result.keyOf(result.name, result.scala) -> result.scala)
+    val resultKeys     = results.map(result => ServerBinding.Result.keyOf(result.name, result.scala) -> result.scala)
     val resultOrigins  =
-      results.flatMap(result => result.origin.map(Binding.Result.keyOf(result.name, result.scala) -> _))
+      results.flatMap(result => result.origin.map(ServerBinding.Result.keyOf(result.name, result.scala) -> _))
     resultKeys.groupBy(_._1).foreach { case (key, same) =>
       if (same.size > 1) errors += s"the result binding $key is given ${same.size} times; give it one time"
     }
@@ -280,8 +291,8 @@ object SchemaMacro {
           val wanted = kind match {
             case Kind.Scalar      => "Binding.scalar is for a scalar or an enum"
             case Kind.Enumeration => "Binding.enumeration is for an enum"
-            case Kind.Input       => "Binding.input is for an input object"
-            case Kind.Result      => "Binding.result is for a built-in scalar"
+            case Kind.Input       => "ServerBinding.input is for an input object"
+            case Kind.Result      => "ServerBinding.result is for a built-in scalar"
           }
           errors += s"$name is a ${tpe.kind.label}, and $wanted"
       }
@@ -448,7 +459,7 @@ object SchemaMacro {
       text: String,
       arguments: String,
       used: List[Sdl[?]],
-      own: List[Binding[?, ?]]
+      own: List[TypeBinding[?, ?]]
   ): Sdl[String] =
     new Sdl[String](
       text,

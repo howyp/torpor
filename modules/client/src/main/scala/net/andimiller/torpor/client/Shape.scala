@@ -19,13 +19,19 @@ enum Shape {
   /** A sealed trait, by its case classes. No input type is one. */
   case Sealed(name: String, members: List[Shape])
 
-  /** Anything else: a primitive, or a type whose own codec decides what it writes, such as an id. */
+  /** Anything else, such as a primitive. */
   case Leaf(name: String)
 
-  /** A type the document can say nothing about, so it fits any leaf: an opaque type, whose own codec decides, or
-    * `Nothing`, the type of what `None` holds and `Nil` contains.
-    */
+  /** One of these shapes: the input objects of one collection, written with `input(…)` with different fields. */
+  case Alternatives(shapes: List[Shape])
+
+  /** `Nothing`, the type of what `None` holds and `Nil` contains: a value of it fits anywhere. */
   case Trusted(name: String)
+
+  /** A value of the Scala type of a binding: `names` are the SDL types bound to it, and `plain` is its shape apart from
+    * the bindings.
+    */
+  case Bound(names: List[String], plain: Shape)
 
   /** The literal `null`: a value sent as null, as opposed to a `None`, which is left out. */
   case Null
@@ -44,5 +50,7 @@ enum Shape {
     case Sealed(name, _)  => name
     case Leaf(name)       => name
     case Trusted(name)    => name
+    case Bound(_, plain)  => plain.render
+    case Alternatives(of) => of.map(_.render).distinct.mkString(" | ")
   }
 }

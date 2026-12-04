@@ -1,25 +1,27 @@
 package net.andimiller.torpor.client
 
-import io.circe.{Encoder, Json, JsonObject}
-
 import scala.language.dynamics
 import scala.quoted.*
 
 /** An input object written with `input(name = value, …)`. Its type lists each field it was given and the type of the
-  * value, which is what a typed operation checks against the schema's input type when it is passed as a variable.
+  * value, which is what a typed operation checks against the schema's input type when it is passed as a variable. The
+  * values stay Scala values: the operation writes them, as the input type and the bindings say.
   */
-final class InputObject[+Fields <: Tuple](val json: JsonObject)
+final class InputObject[+Fields <: Tuple] private[client] (
+    /** Not part of the API: the generated code reads it. */
+    val values: Map[String, Any]
+) {
+  override def toString: String =
+    values.toList.map { case (name, value) => s"$name = $value" }.mkString("input(", ", ", ")")
+}
 
 object InputObject {
 
-  given [I <: InputObject[Tuple]]: Encoder[I] = Encoder.instance(input => Json.fromJsonObject(input.json))
-
-  /** Called by code the macro generates; not part of the API. A field given as `None` has no value, and is left out. */
-  def of[Fields <: Tuple](fields: List[(String, Option[Json])]): InputObject[Fields] =
-    new InputObject(JsonObject.fromIterable(fields.collect { case (name, Some(json)) => name -> json }))
+  /** Called by code the macro generates; not part of the API. */
+  def of[Fields <: Tuple](fields: List[(String, Any)]): InputObject[Fields] = new InputObject(fields.toMap)
 }
 
-/** Writes an input object from named fields, each encoded with the `Encoder` in scope for its type:
+/** Writes an input object from named fields:
   * {{{
   * input(species = "DOG", first = Some(10), nickname = null)
   * }}}

@@ -2,7 +2,16 @@ package net.andimiller.torpor.source
 
 import cats.effect.Concurrent
 import io.circe.{Decoder, Encoder, Json}
-import net.andimiller.torpor.core.{Binding, FieldAccess, FieldCoordinate, ObjectAccess, ObjectType, Sdl, SnapshotCodec}
+import net.andimiller.torpor.core.{
+  Binding,
+  TypeBinding,
+  FieldAccess,
+  FieldCoordinate,
+  ObjectAccess,
+  ObjectType,
+  Sdl,
+  SnapshotCodec
+}
 import net.andimiller.torpor.schema.{Schema, SdlFragment, TypeDef as SdlTypeDef, TypeKind, TypeRef as SdlRef}
 
 import scala.collection.mutable
@@ -43,7 +52,7 @@ object ComposeMacro {
   /** Called by code that the macro generates; not part of the API. The bindings of every fragment. A binding of `ID` is
     * for the arguments of its fragment only, so it is not here.
     */
-  def bindings[F[_]](sources: List[Source[F, ?, ?, ?]]): Map[String, Binding[?, ?]] = {
+  def bindings[F[_]](sources: List[Source[F, ?, ?, ?]]): Map[String, TypeBinding[?, ?]] = {
     val supplied =
       sources.flatMap(source => source.fragment.bindings.toList.map(source.id -> _)).filterNot(_._2._1 == "ID")
     // The compiler checked that the sources that bind one SDL type took the same binding value, so each entry of a
@@ -52,7 +61,7 @@ object ComposeMacro {
   }
 
   /** Called by code that the macro generates; not part of the API. How the binding of an SDL type writes a value. */
-  def writer(bindings: Map[String, Binding[?, ?]], name: String): Any => Json =
+  def writer(bindings: Map[String, TypeBinding[?, ?]], name: String): Any => Json =
     bindings(name).write.asInstanceOf[Any => Json]
 
   /** Checks the sources, and gives the accessors, the leaf encoders and the snapshot codecs. Aborts if a check fails.
@@ -60,7 +69,7 @@ object ComposeMacro {
   private def checked[F[_]: Type](
       sources: Expr[Matchable],
       objectTypes: Expr[Tuple | ObjectType[?, ?] | ObjectType.SealedTrait[?, ?]],
-      bindings: Expr[Map[String, Binding[?, ?]]],
+      bindings: Expr[Map[String, TypeBinding[?, ?]]],
       isDurable: Boolean
   )(using Quotes): (
       Expr[Map[(String, Class[?]), ObjectAccess]],
@@ -385,7 +394,7 @@ object ComposeMacro {
     /** How one value of a leaf type is written, or why its Scala type is not accepted. The rule is closed:
       *
       *   - a type with a binding is the bound Scala type, and the binding writes it;
-      *   - a built-in scalar is its own Scala type, or a type that a `Binding.result` gives it;
+      *   - a built-in scalar is its own Scala type, or a type that a `ServerBinding.result` gives it;
       *   - an enum with no binding is one of its values, as a string literal.
       */
     def leafOf(scala: TypeRepr, named: String, at: String): Either[String, Expr[Any => Json]] =
@@ -402,7 +411,7 @@ object ComposeMacro {
             case (None, None)      =>
               Left(
                 s"$at: the SDL type $named is the Scala type ${own.head._1.name}, but the Scala type is ${scala.name}. " +
-                  s"Return ${own.head._1.name}, or give Binding.result[\"$named\", ${scala.name}] with the bindings " +
+                  s"Return ${own.head._1.name}, or give ServerBinding.result[\"$named\", ${scala.name}] with the bindings " +
                   "of the fragment"
               )
           }

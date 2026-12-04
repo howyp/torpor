@@ -23,7 +23,8 @@ final class PublicApiSuite extends munit.FunSuite {
     classOf[net.andimiller.torpor.explain.Explain.type],
     classOf[net.andimiller.torpor.relay.Connection[?]],
     classOf[net.andimiller.torpor.http.TorporHttp.type],
-    classOf[net.andimiller.torpor.testkit.GoldenGraphqlsTest]
+    classOf[net.andimiller.torpor.testkit.GoldenGraphqlsTest],
+    classOf[net.andimiller.torpor.client.GraphQLClient[?]]
   )
 
   private def tastyFiles(module: Class[?]): List[String] = {

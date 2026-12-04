@@ -27,8 +27,11 @@ object GraphQLError {
   }
 }
 
-/** The server answered, but with errors. Any data it sent alongside them is not read. */
-final class GraphQLFailure(val errors: List[GraphQLError])
+/** The server answered, but with errors. `data` is what the server sent with the errors, if anything: a server may
+  * answer the fields that did not fail, and give null for the ones that did. It is JSON, because a field that is not
+  * null in the schema can be null here.
+  */
+final class GraphQLFailure(val errors: List[GraphQLError], val data: Option[Json])
     extends RuntimeException(errors.map(_.message).mkString("; "))
 
 /** Runs typed operations against a GraphQL endpoint over HTTP.
@@ -64,7 +67,8 @@ final class GraphQLClient[F[_]: Concurrent](client: Client[F], endpoint: Uri) {
   private def read[D: Decoder](json: Json, status: Status): F[D] =
     json.hcursor.get[Option[List[GraphQLError]]]("errors").map(_.toList.flatten) match {
       case Left(failure)                    => raise(failure)
-      case Right(errors) if errors.nonEmpty => raise(new GraphQLFailure(errors))
+      case Right(errors) if errors.nonEmpty =>
+        raise(new GraphQLFailure(errors, json.hcursor.downField("data").focus.filterNot(_.isNull)))
       case Right(_) if !status.isSuccess    => raise(UnexpectedStatus(status, Method.POST, endpoint))
       case Right(_)                         => Concurrent[F].fromEither(json.hcursor.get[D]("data"))
     }

@@ -2,7 +2,7 @@ package net.andimiller.torpor.client
 
 import cats.effect.IO
 import io.circe.{Decoder, Json}
-import net.andimiller.torpor.core.{Binding, ObjectType}
+import net.andimiller.torpor.core.{Binding, Bindings, ObjectType}
 import net.andimiller.torpor.http.TorporHttp
 import net.andimiller.torpor.macros.schema
 import net.andimiller.torpor.source.*
@@ -11,7 +11,7 @@ import org.http4s.circe.*
 import org.http4s.client.{Client, UnexpectedStatus}
 import org.http4s.implicits.*
 
-/** A value class, read by its own decoder where the API binds it. */
+/** A value class, read by its own decoder where a field binding names it. */
 final case class PetId(value: String) extends AnyVal
 
 object PetId {
@@ -24,7 +24,7 @@ final class GraphQLClientSuite extends munit.CatsEffectSuite {
   import GraphQLClientSuite.*
 
   private val sdl = schema
-    .binds(Binding.enumeration["Species", Species])
+    .binds(shared)
     .definition("""enum Species { DOG CAT }
     type Pet { id: ID! name: String! species: Species! age: Int owner: Owner }
     type Owner { name: String! pets: [Pet!]! }
@@ -56,7 +56,7 @@ final class GraphQLClientSuite extends munit.CatsEffectSuite {
       new GraphQLClient[IO](Client.fromHttpApp(TorporHttp.routes(torpor).orNotFound), uri"/graphql")
     }
 
-  private val petshop = Api.sdl(PetshopSchema.sdl)
+  private val petshop = Api.definition(PetshopSchema.sdl)
 
   private val onePet = petshop.operation("query P($id: ID!) { pet(id: $id) { name } }")
 
@@ -177,7 +177,7 @@ final class GraphQLClientSuite extends munit.CatsEffectSuite {
 
   test("a typed operation reads a union as the member the server answered with, and that member's fields as they are") {
     val home =
-      petshop.operation("{ home(pet: \"1\") { __typename ... on Owner { name } ... on Shelter { capacity } } }")
+      petshop.operation("{ home(pet: \"1\") { ... on Owner { name } ... on Shelter { capacity } } }")
 
     for {
       graphql <- client
@@ -190,7 +190,7 @@ final class GraphQLClientSuite extends munit.CatsEffectSuite {
 
   test("a typed operation reads a union as no member that the server did not answer with") {
     val home =
-      petshop.operation("{ home(pet: \"1\") { __typename ... on Owner { name } ... on Shelter { capacity } } }")
+      petshop.operation("{ home(pet: \"1\") { ... on Owner { name } ... on Shelter { capacity } } }")
 
     for {
       graphql <- client
@@ -222,8 +222,9 @@ final class GraphQLClientSuite extends munit.CatsEffectSuite {
     }
   }
 
-  test("a typed operation reads a field as the type the API binds for that field") {
-    val pets = petshop.read["Pet.id", PetId].operation("{ pets { id } }")
+  test("a typed operation reads a field as the type that a field binding gives it") {
+    val pets =
+      Api.binds(ClientBinding.field["Pet.id", PetId]).definition(PetshopSchema.sdl).operation("{ pets { id } }")
 
     for {
       graphql <- client
@@ -234,15 +235,38 @@ final class GraphQLClientSuite extends munit.CatsEffectSuite {
     }
   }
 
-  test("a typed operation reads a leaf as the type the API binds for its type") {
-    val pets = petshop.read["Int", Long].operation("{ pets { age } }")
+  test("a client reads and writes an enum with the binding that the server takes too") {
+    val pets = Api
+      .binds(shared)
+      .definition(PetshopSchema.sdl)
+      .operation(
+        "query P($species: Species) { pets(species: $species) { species } }"
+      )
 
     for {
       graphql <- client
-      data    <- graphql.run(pets())
+      data    <- graphql.run(pets(species = Species.DOG))
     } yield {
-      val ages: List[Option[Long]] = data.pets.map(_.age)
-      assertEquals(ages, List(Some(3L), None, Some(7L)))
+      val species: List[Species] = data.pets.map(_.species)
+      assertEquals(species, List(Species.DOG, Species.DOG, Species.DOG))
+    }
+  }
+
+  test("errors in the response keep the data that the server sent with them") {
+    val pets = petshop.operation("query P($id: ID!) { pets { name } pet(id: $id) { name } }")
+
+    for {
+      graphql <- client
+      failure <- graphql.run(pets(id = "broken")).attempt
+    } yield failure match {
+      case Left(raised: GraphQLFailure) =>
+        assertEquals(
+          raised.data.flatMap(_.hcursor.downField("pets").focus).map(_.noSpaces),
+          Some(
+            """[{"name":"Rex"},{"name":"Fido"},{"name":"Bo"}]"""
+          )
+        )
+      case other                        => fail(s"expected a GraphQLFailure, got $other")
     }
   }
 }
@@ -250,6 +274,9 @@ final class GraphQLClientSuite extends munit.CatsEffectSuite {
 object GraphQLClientSuite {
 
   enum Species { case DOG, CAT }
+
+  // the bindings that the server and its clients share
+  val shared = Bindings(Binding.enumeration["Species", Species])
 
   final case class Pet(id: String, name: String, species: Species, age: Option[Int], owner: Option[Owner])
   final case class Owner(name: String, pets: List[Pet])

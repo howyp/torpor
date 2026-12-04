@@ -1,25 +1,32 @@
 package net.andimiller.torpor.client
 
-import io.circe.{Encoder, Json}
+import io.circe.{Decoder, Json}
+import net.andimiller.torpor.core.{Binding, Bindings, ServerBinding}
+
+import java.time.LocalDate
 
 /** Value classes, written as the value they wrap. */
 final case class Count(value: Int) extends AnyVal
 
-object Count {
-  given Encoder[Count] = Encoder.encodeInt.contramap(_.value)
-}
-
 final case class Label(value: String) extends AnyVal
 
 object Label {
-  given Encoder[Label] = Encoder.encodeString.contramap(_.value)
+  given Decoder[Label] = Decoder.decodeString.map(Label(_))
 }
+
+/** The Scala enum of the SDL enum `Genre`. */
+enum Genre { case FICTION, SCIENCE }
+
+/** A filter of shelves, as a case class: an input object by the names of its fields. */
+final case class Filter(genre: Genre, minItems: Option[Int])
 
 /** What compiles and what does not when an operation's types are written by the macro. */
 final class TypedOperationSuite extends munit.FunSuite {
 
-  private val library = Api.sdl(LibrarySchema.sdl)
-  private val petshop = Api.sdl(PetshopSchema.sdl)
+  private val library = Api
+    .binds(Binding.scalar["Date", LocalDate], Binding.enumeration["Genre", Genre])
+    .definition(LibrarySchema.sdl)
+  private val petshop = Api.definition(PetshopSchema.sdl)
 
   private val shelves = library.operation(
     """
@@ -33,13 +40,13 @@ final class TypedOperationSuite extends munit.FunSuite {
   )
 
   test("an Api takes the schema as a literal") {
-    val literal = Api.sdl("type Query { answer: Int! }").operation("{ answer }")
+    val literal = Api.definition("type Query { answer: Int! }").operation("{ answer }")
 
     val read: literal.Data => Int = _.answer
   }
 
   test("a schema that does not parse does not compile") {
-    val errors = compileErrors("""Api.sdl("type Query { pets: }")""")
+    val errors = compileErrors("""Api.definition("type Query { pets: }")""")
 
     assert(errors.contains("cannot parse SDL"), errors)
   }
@@ -80,18 +87,22 @@ final class TypedOperationSuite extends munit.FunSuite {
     assertEquals(shelves(names = Nil).variables.toMap, Map("names" -> Json.arr()))
   }
 
-  test("a union has a view per member when the document selects __typename") {
-    val home =
-      petshop.operation("{ home(pet: \"1\") { __typename ... on Owner { name } ... on Shelter { capacity } } }")
+  test("a union has a view per member") {
+    val home = petshop.operation("{ home(pet: \"1\") { ... on Owner { name } ... on Shelter { capacity } } }")
 
     val read: home.Data => Option[Int] = _.home.flatMap(_.asShelter).map(_.capacity)
   }
 
-  test("a union has no view per member when the document does not select __typename") {
-    val home   = petshop.operation("{ home(pet: \"1\") { ... on Owner { name } ... on Shelter { capacity } } }")
-    val errors = compileErrors("""Option.empty[home.Data].flatMap(_.home).flatMap(_.asShelter)""")
+  test("a union has __typename, the names of its members") {
+    val home = petshop.operation("{ home(pet: \"1\") { ... on Owner { name } } }")
 
-    assert(errors.contains("asShelter"), errors)
+    val read: home.Data => Option["Owner" | "Shelter"] = _.home.map(_.__typename)
+  }
+
+  test("the document that is sent selects __typename in a union") {
+    val home = petshop.operation("{ home(pet: \"1\") { ... on Owner { name } } }")
+
+    assert(home.document.contains("__typename"), home.document)
   }
 
   test("an enum variable takes a literal of its values") {
@@ -121,7 +132,7 @@ final class TypedOperationSuite extends munit.FunSuite {
     val errors = compileErrors("""pets(first = Label("two"))""")
 
     assert(
-      errors.contains("$first is a Int in the schema, so it is written as BigInt or Int or Long, not String"),
+      errors.contains("$first is the scalar Int in the schema, so it is written as BigInt or Int or Long, not String"),
       errors
     )
   }
@@ -133,7 +144,7 @@ final class TypedOperationSuite extends munit.FunSuite {
   }
 
   test("an input object's field given as null is sent as null") {
-    val request = shelves(names = List("fiction"), filter = input(genre = "FICTION", minItems = null))
+    val request = shelves(names = List("fiction"), filter = input(genre = Genre.FICTION, minItems = null))
 
     assertEquals(
       request.variables.toMap.get("filter"),
@@ -148,13 +159,13 @@ final class TypedOperationSuite extends munit.FunSuite {
   }
 
   test("an input object is written with input(…)") {
-    val request = shelves(names = List("fiction"), filter = input(genre = "FICTION"))
+    val request = shelves(names = List("fiction"), filter = input(genre = Genre.FICTION))
 
     assertEquals(request.variables.toMap.get("filter"), Some(Json.obj("genre" -> Json.fromString("FICTION"))))
   }
 
   test("an input object's field given as None is left out") {
-    val request = shelves(names = List("fiction"), filter = input(genre = "FICTION", minItems = Option.empty[Int]))
+    val request = shelves(names = List("fiction"), filter = input(genre = Genre.FICTION, minItems = Option.empty[Int]))
 
     assertEquals(request.variables.toMap.get("filter"), Some(Json.obj("genre" -> Json.fromString("FICTION"))))
   }
@@ -162,7 +173,25 @@ final class TypedOperationSuite extends munit.FunSuite {
   test("an input object may hold a list of input objects") {
     val request = shelves(
       names = List("fiction"),
-      filter = input(genre = "FICTION", or = List(input(genre = "SCIENCE"), input(genre = "FICTION", minItems = 3)))
+      filter = input(
+        genre = Genre.FICTION,
+        or = List(input(genre = Genre.SCIENCE, minItems = None), input(genre = Genre.FICTION, minItems = Some(3)))
+      )
+    )
+
+    assertEquals(
+      request.variables.toMap.get("filter").map(_.noSpaces),
+      Some("""{"genre":"FICTION","or":[{"genre":"SCIENCE"},{"genre":"FICTION","minItems":3}]}""")
+    )
+  }
+
+  test("the input objects of one list may have different fields") {
+    val request = shelves(
+      names = Nil,
+      filter = input(
+        genre = Genre.FICTION,
+        or = List(input(genre = Genre.SCIENCE), input(genre = Genre.FICTION, minItems = 3))
+      )
     )
 
     assertEquals(
@@ -199,8 +228,73 @@ final class TypedOperationSuite extends munit.FunSuite {
     val read: fiction.Data => List[String] = _.fiction.map(_.name)
   }
 
-  test("a custom scalar is read as Json when no binding names its type") {
-    val read: shelves.Data => List[Option[Json]] = _.shelves.map(_.published)
+  test("a custom scalar is read as the type of its binding") {
+    val read: shelves.Data => List[Option[LocalDate]] = _.shelves.map(_.published)
+  }
+
+  test("a custom scalar with no binding does not compile") {
+    val errors =
+      compileErrors("""Api.definition(LibrarySchema.sdl).operation("{ shelves(names: []) { published } }")""")
+
+    assert(errors.contains("Shelf.published is the scalar Date, which has no binding"), errors)
+  }
+
+  test("an enum with a binding is read as its Scala enum") {
+    val genres = Api
+      .binds(Binding.scalar["Date", LocalDate], Binding.enumeration["Genre", Genre])
+      .definition("""enum Genre { FICTION SCIENCE } scalar Date type Query { genres: [Genre!]! }""")
+      .operation("{ genres }")
+
+    val read: genres.Data => List[Genre] = _.genres
+  }
+
+  test("an enum variable with a binding is written by its binding") {
+    val request = shelves(names = Nil, filter = input(genre = Genre.SCIENCE))
+
+    assertEquals(request.variables.toMap.get("filter"), Some(Json.obj("genre" -> Json.fromString("SCIENCE"))))
+  }
+
+  test("an enum variable with a binding does not take a literal") {
+    val errors = compileErrors("""shelves(names = Nil, filter = input(genre = "SCIENCE"))""")
+
+    assert(
+      errors.contains(
+        "$filter.genre is the enum Genre, which the API binds to Genre, so it is written as a Genre, not \"SCIENCE\""
+      ),
+      errors
+    )
+  }
+
+  test("an input object may be a case class") {
+    val request = shelves(names = Nil, filter = Filter(genre = Genre.FICTION, minItems = Some(2)))
+
+    assertEquals(
+      request.variables.toMap.get("filter"),
+      Some(Json.obj("genre" -> Json.fromString("FICTION"), "minItems" -> Json.fromInt(2)))
+    )
+  }
+
+  test("a variable of a bound scalar is written by its binding") {
+    val pet = Api
+      .binds(Binding.scalar["ID", Long])
+      .definition(PetshopSchema.sdl)
+      .operation(
+        "query P($id: ID!) { pet(id: $id) { name } }"
+      )
+
+    assertEquals(pet(id = 7L).variables.toMap, Map("id" -> Json.fromLong(7)))
+  }
+
+  test("a variable of a bound scalar given another type does not compile") {
+    val pet    = Api
+      .binds(Binding.scalar["ID", Long])
+      .definition(PetshopSchema.sdl)
+      .operation(
+        "query P($id: ID!) { pet(id: $id) { name } }"
+      )
+    val errors = compileErrors("""pet(id = "7")""")
+
+    assert(errors.contains("$id is the scalar ID, which the API binds to Long, so it is written as a Long"), errors)
   }
 
   test("reading a field the operation does not select does not compile") {
@@ -231,7 +325,7 @@ final class TypedOperationSuite extends munit.FunSuite {
     val errors = compileErrors("""shelves(names = List("a"), first = "two")""")
 
     assert(
-      errors.contains("$first is a Int in the schema, so it is written as BigInt or Int or Long, not String"),
+      errors.contains("$first is the scalar Int in the schema, so it is written as BigInt or Int or Long, not String"),
       errors
     )
   }
@@ -289,7 +383,7 @@ final class TypedOperationSuite extends munit.FunSuite {
       """
     )
 
-    assert(pets.document.contains("pets { id name age owner { name } }"), pets.document)
+    val read: pets.Data => List[Option[Option[String]]] = _.pets.map(pet => pet.age.map(_ => pet.owner.map(_.name)))
   }
 
   test("an operation may be joined from constant strings with +") {
@@ -321,19 +415,72 @@ final class TypedOperationSuite extends munit.FunSuite {
     assert(errors.contains("nickname"), errors)
   }
 
-  test("a binding needs a Decoder for the type it names") {
-    val errors = compileErrors(
-      """final class Published
-         library.read["Date", Published]"""
-    )
+  test("a field binding reads one field as its type") {
+    val pets =
+      Api.binds(ClientBinding.field["Pet.id", Label]).definition(PetshopSchema.sdl).operation("{ pets { id } }")
 
-    assert(errors.contains("Decoder"), errors)
+    val read: pets.Data => List[Label] = _.pets.map(_.id)
   }
 
-  test("a later binding of the same name replaces an earlier one") {
-    val rebound =
-      library.read["Date", String].read["Date", java.time.LocalDate].operation("{ shelves(names: []) { published } }")
+  test("a field binding wins over the binding of the type of the field") {
+    val pets = Api
+      .binds(Binding.scalar["ID", Long], ClientBinding.field["Pet.id", Label])
+      .definition(PetshopSchema.sdl)
+      .operation("{ pets { id } }")
 
-    val read: rebound.Data => List[Option[java.time.LocalDate]] = _.shelves.map(_.published)
+    val read: pets.Data => List[Label] = _.pets.map(_.id)
+  }
+
+  test("a field binding of a field that the schema does not have does not compile") {
+    val errors = compileErrors("""Api.binds(ClientBinding.field["Pet.colour", Label]).definition(PetshopSchema.sdl)""")
+
+    assert(errors.contains("ClientBinding.field[\"Pet.colour\", …]: the schema has no field Pet.colour"), errors)
+  }
+
+  test("a field binding of a field that is an object does not compile") {
+    val errors = compileErrors("""Api.binds(ClientBinding.field["Pet.owner", Label]).definition(PetshopSchema.sdl)""")
+
+    assert(errors.contains("a field binding is for a field of a scalar or an enum"), errors)
+  }
+
+  test("a binding of a type that is not a scalar or an enum does not compile") {
+    val errors = compileErrors("""Api.binds(Binding.scalar["Shelf", String]).definition(LibrarySchema.sdl)""")
+
+    assert(errors.contains("Shelf is a object, and Binding.scalar is for a scalar or an enum"), errors)
+  }
+
+  test("an enum binding whose cases are not the values of the SDL enum does not compile") {
+    val errors = compileErrors("""Api.binds(Binding.enumeration["Species", Genre]).definition(PetshopSchema.sdl)""")
+
+    assert(errors.contains("the cases of Genre are not the values of the SDL enum Species"), errors)
+  }
+
+  test("two bindings of one type do not compile") {
+    val errors =
+      compileErrors(
+        """Api.binds(Binding.scalar["ID", Long], Binding.scalar["ID", String]).definition(PetshopSchema.sdl)"""
+      )
+
+    assert(errors.contains("ID has 2 bindings; give one"), errors)
+  }
+
+  test("a binding of a type that the schema does not have is for another API, and compiles") {
+    val api = Api.binds(Binding.scalar["Date", LocalDate]).definition(PetshopSchema.sdl)
+  }
+
+  test("a Bindings value with a server binding in it does not compile") {
+    val errors = compileErrors(
+      """val server = Bindings(Binding.scalar["Date", LocalDate], ServerBinding.input["ShelfFilter", Json])
+         Api.binds(server).definition(LibrarySchema.sdl)"""
+    )
+
+    assert(errors.contains("is a ServerBinding, which a server takes and a client does not"), errors)
+  }
+
+  test("a Bindings value of shared bindings is what a client takes") {
+    val shared = Bindings(Binding.scalar["Date", LocalDate], Binding.enumeration["Genre", Genre])
+    val dates  = Api.binds(shared).definition(LibrarySchema.sdl).operation("{ shelves(names: []) { published } }")
+
+    val read: dates.Data => List[Option[LocalDate]] = _.shelves.map(_.published)
   }
 }
